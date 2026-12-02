@@ -1,0 +1,143 @@
+========================================
+  AutoDL 远程服务器使用说明
+========================================
+
+本项目代码运行在 AutoDL (https://www.autodl.com) 远程 GPU 服务器上。
+
+----------------------------------------
+一、AutoDL 服务器基本信息
+----------------------------------------
+- 平台:AutoDL 算力市场
+- 操作系统:Ubuntu (Linux)
+- 连接方式:SSH / JupyterLab / VSCode Remote
+- 镜像:通常使用 PyTorch 或 TensorFlow 预装镜像
+
+----------------------------------------
+二、清理系统盘垃圾缓存
+----------------------------------------
+
+1. 清理 apt 缓存:
+   $ sudo apt-get clean
+   $ sudo apt-get autoremove -y
+
+2. 清理 pip 缓存:
+   $ pip cache purge
+   或
+   $ pip3 cache purge
+
+3. 清理 conda 缓存:
+   $ conda clean -a -y
+
+4. 清理系统日志:
+   $ sudo journalctl --vacuum-time=7d     # 保留最近7天日志
+   $ sudo rm -rf /var/log/*.gz            # 删除旧的压缩日志
+
+5. 清理临时文件:
+   $ sudo rm -rf /tmp/*
+   $ sudo rm -rf /var/tmp/*
+
+6. 清理用户缓存:
+   $ rm -rf ~/.cache/*
+
+7. 清理 Docker (如果使用):
+   $ docker system prune -a
+
+8. 一键清理脚本(系统盘):
+   $ sudo apt-get clean && sudo apt-get autoremove -y && pip cache purge && conda clean -a -y && rm -rf ~/.cache/* /tmp/*
+
+----------------------------------------
+三、清理数据盘垃圾缓存
+----------------------------------------
+
+数据盘一般挂载在 /root/autodl-tmp 或 /data 等目录。
+
+1. 进入数据盘目录查看占用:
+   $ cd /root/autodl-tmp    # 或你的数据盘路径
+   $ du -sh *               # 查看各文件夹大小
+   $ df -h                  # 查看磁盘整体使用情况
+
+2. 清理 Python 生成的 __pycache__ 目录:
+   $ find /root/autodl-tmp -type d -name "__pycache__" -exec rm -rf {} +
+
+3. 清理 .pyc 文件:
+   $ find /root/autodl-tmp -type f -name "*.pyc" -delete
+
+4. 清理训练产生的临时文件(如 checkpoint、log 等,请谨慎):
+   $ find /root/autodl-tmp -type f -name "*.log" -mtime +30 -delete      # 删除30天前的日志
+   $ find /root/autodl-tmp -type f -name "*.tmp" -delete                 # 删除临时文件
+   $ find /root/autodl-tmp -type d -name "checkpoints" -exec rm -rf {} + # 删除checkpoints(谨慎!)
+
+5. 清理 Jupyter Notebook 缓存:
+   $ jupyter kernelspec list                 # 查看内核
+   $ rm -rf ~/.local/share/jupyter/runtime/*
+
+6. 清理模型数据集缓存(根据实际情况):
+   - PyTorch:  ~/.cache/torch/hub/checkpoints/
+   - TensorFlow: ~/.keras/datasets/
+   $ rm -rf ~/.cache/torch/hub/checkpoints/*
+
+7. 清理 Empty Trash:
+   $ rm -rf ~/.local/share/Trash/*
+
+----------------------------------------
+四、实用技巧
+----------------------------------------
+
+1. 查看大文件排行(找出最占空间的文件):
+   $ du -ah /root | sort -rh | head -20
+
+2. 查看磁盘使用概况:
+   $ df -h
+   $ du -sh /root/*
+
+3. AutoDL 控制台也提供了"重置系统盘"功能,必要时可在网页端操作。
+
+4. 建议定期(每周)执行清理操作,避免磁盘爆满导致训练中断。
+
+5. 重要的模型权重和数据请及时下载到本地或备份,服务器数据盘在释放后会清空。
+
+6. 终端中长期执行命令请使用 screen 等工具开后台运行,确保程序不受 SSH 连接中断影响:
+   参考 AutoDL 官方文档: https://www.autodl.com/docs/daemon/
+   常用 screen 命令:
+   $ screen -S my_session              # 创建一个名为 my_session 的会话
+   $ screen -ls                        # 查看所有会话
+   $ screen -r my_session              # 重新连接到 my_session
+   # 快捷键 Ctrl+A+D  脱离当前会话(后台继续运行)
+
+----------------------------------------
+五、实战记录(2026-09-19)
+----------------------------------------
+
+服务器根目录占用情况:
+root@autodl-container-91c546a28a-ce85deb7:~# du -sh *
+944K    005sketch_stage1_fixed_train.csv
+0       autodl-fs
+0       autodl-pub
+35G     autodl-tmp
+25M     description
+9.3G    miniconda3
+49M     nltk_data
+1.5M    swanlog
+0       tf-logs
+
+数据盘清理执行记录:
+root@autodl-container-91c546a28a-ce85deb7:~# find /root/autodl-tmp -type f -name "*.log" -mtime +30 -delete
+root@autodl-container-91c546a28a-ce85deb7:~# find /root/autodl-tmp -type f -name "*.tmp" -delete
+root@autodl-container-91c546a28a-ce85deb7:~# find /root/autodl-tmp -type d -name "checkpoints" -exec rm -rf {} +
+
+深层清理(删除代码未引用的冗余目录,回收 ~19G):
+- model_cache (16G): 顶层独立缓存,代码硬编码路径是 Qwen/model_cache/ 内部那份
+- output    (3.9G): 全项目无任何代码引用
+- testtxt, tuili, huggingface_cache: 零碎垃圾
+
+清理后结果:
+root@autodl-container-91c546a28a-ce85deb7:~/autodl-tmp# du -sh * | sort -rh
+16G     Qwen
+164M    data
+1.6M    log
+1.4M    forcsv
+0       checkpoint
+
+autodl-tmp 从 35G 降至 16G,miniconda3 (9.3G) 仍为系统盘大户。
+
+========================================

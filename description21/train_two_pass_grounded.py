@@ -1,0 +1,1653 @@
+"""
+稠密 Patch MIL Two-Pass Collaborative Framework 的正式训练入口。
+
+训练单位是“图片”，而非独立 Tag 行：
+  - 每张图的 25 个 Tag 先分别完成文字诊断、稠密 Patch 局部证据路由和 Tag BCE；
+  - 25 个无答案泄漏的 Tag 表征再聚合为一个图片表征；
+  - 五属性分与总分只在图片级计算一次，避免同一全局标签被复制 25 次。
+
+Pass 1 缓存兼容：
+  - 旧版与新版缓存都只读取 ``texts`` 作为全图视觉摘要；
+  - 当前 Tag 直接从完整 SGIN F4 [2048, 7, 7] 的 49 个空间 Patch 中选择证据；
+  - 不依赖无监督生成框，因此不要求候选框覆盖或定位准确。
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as datetime_module
+import json
+import math
+import os
+import random
+import subprocess
+import sys
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+from peft import LoraConfig, get_peft_model
+from sklearn.model_selection import StratifiedKFold
+from torch import Tensor
+from torch.optim import AdamW
+from torch.utils.data import DataLoader, Dataset
+from tqdm import tqdm
+from transformers import (
+    AutoProcessor,
+    Qwen2_5_VLForConditionalGeneration,
+    get_linear_schedule_with_warmup,
+)
+
+try:
+    from transformers import get_constant_schedule_with_warmup
+except ImportError:
+    get_constant_schedule_with_warmup = None
+
+from grounded_two_pass_framework import GroundedTwoPassCollaborativeFramework
+from pass1_grounding import GroundingRecord, load_grounding_records
+from sgin_teacher import (
+    gather_grounded_two_pass_batch,
+    load_teacher_cache,
+    normalize_image_key,
+)
+
+
+ATTRIBUTE_COLUMNS = (
+    "artistic_infectivity",
+    "composition",
+    "details_and_texture",
+    "light",
+    "structure",
+)
+DEFAULT_MODEL_ID = "/app/model_cache/pretrained/Qwen2.5-VL-7B-Instruct"
+
+
+def set_seed(seed: int) -> None:
+    """固定训练入口控制的随机源。"""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+
+
+def seed_worker(worker_id: int) -> None:
+    """设置 DataLoader worker 的确定性随机种子。"""
+    del worker_id
+    worker_seed = torch.initial_seed() % (2**32)
+    random.seed(worker_seed)
+    np.random.seed(worker_seed)
+
+
+@dataclass(frozen=True)
+class ImageScoreTarget:
+    """一张图的五属性真值和总分真值。"""
+
+    attributes: Tuple[float, float, float, float, float]
+    total_score: float
+
+
+def load_image_score_targets(
+    all_csv_path: str,
+) -> Tuple[pd.DataFrame, Dict[str, ImageScoreTarget]]:
+    """读取图片级 all.csv，并构造规范化图片键到评分目标的映射。"""
+    dataframe = pd.read_csv(all_csv_path)
+    required = {"image_name", "overall_score", *ATTRIBUTE_COLUMNS}
+    missing = required - set(dataframe.columns)
+    if missing:
+        raise ValueError(
+            f"{all_csv_path} 缺少图片级评分列 {sorted(missing)}；"
+            f"实际列为 {list(dataframe.columns)}"
+        )
+    dataframe = dataframe.copy()
+    dataframe["image_key"] = dataframe["image_name"].map(normalize_image_key)
+
+    targets: Dict[str, ImageScoreTarget] = {}
+    for row in dataframe.itertuples(index=False):
+        image_key = str(row.image_key)
+        target = ImageScoreTarget(
+            attributes=tuple(
+                float(getattr(row, column)) for column in ATTRIBUTE_COLUMNS
+            ),  # type: ignore[arg-type]
+            total_score=float(row.overall_score),
+        )
+        previous = targets.get(image_key)
+        if previous is not None and previous != target:
+            raise ValueError(f"all.csv 中图片 {image_key} 存在冲突评分目标")
+        targets[image_key] = target
+    if not targets:
+        raise ValueError(f"{all_csv_path} 中没有有效图片级评分记录")
+    return dataframe, targets
+
+
+def load_tag_rows(
+    per_defect_csv_path: str,
+    image_targets: Mapping[str, ImageScoreTarget],
+) -> pd.DataFrame:
+    """读取单缺陷 Tag 行，并验证每一行可回连到图片级评分。"""
+    dataframe = pd.read_csv(per_defect_csv_path)
+    required = {
+        "图像名称",
+        "dimension",
+        "tag",
+        "has_defect",
+        "prompt_text",
+        "target_text",
+    }
+    missing = required - set(dataframe.columns)
+    if missing:
+        raise ValueError(
+            f"{per_defect_csv_path} 缺少单缺陷列 {sorted(missing)}；"
+            f"实际列为 {list(dataframe.columns)}"
+        )
+    dataframe = dataframe.copy()
+    dataframe["image_key"] = dataframe["图像名称"].map(normalize_image_key)
+    unmatched = sorted(set(dataframe["image_key"]) - set(image_targets))
+    if unmatched:
+        raise KeyError(
+            f"单缺陷 CSV 有 {len(unmatched)} 张图无法在 all.csv 找到评分，"
+            f"前几个: {unmatched[:5]}"
+        )
+    has_defect = pd.to_numeric(dataframe["has_defect"], errors="raise")
+    invalid = sorted(set(has_defect[~has_defect.isin([0, 1])].tolist()))
+    if invalid:
+        raise ValueError(f"has_defect 必须只包含 0/1，实际发现 {invalid[:5]}")
+    dataframe["has_defect"] = has_defect.astype(np.float32)
+    return dataframe.reset_index(drop=True)
+
+
+def calculate_tag_pos_weights(
+    train_rows: pd.DataFrame,
+    smoothing: float,
+    max_pos_weight: float,
+) -> Tuple[Dict[str, float], List[Dict[str, float]]]:
+    """只使用当前训练 fold 统计每个 Tag 的平滑 BCE 正例权重。"""
+    if smoothing <= 0.0 or not np.isfinite(smoothing):
+        raise ValueError("tag pos_weight smoothing 必须是有限正数")
+    if max_pos_weight <= 0.0 or not np.isfinite(max_pos_weight):
+        raise ValueError("tag pos_weight max 必须是有限正数")
+    weights: Dict[str, float] = {}
+    records: List[Dict[str, float]] = []
+    for tag, group in train_rows.groupby("tag", sort=True):
+        positives = int((group["has_defect"] == 1).sum())
+        support = int(len(group))
+        negatives = support - positives
+        raw_weight = (negatives + smoothing) / (positives + smoothing)
+        applied_weight = min(raw_weight, max_pos_weight)
+        weights[str(tag)] = float(applied_weight)
+        records.append(
+            {
+                "tag": str(tag),
+                "support": float(support),
+                "positive_count": float(positives),
+                "negative_count": float(negatives),
+                "raw_pos_weight": float(raw_weight),
+                "applied_pos_weight": float(applied_weight),
+            }
+        )
+    if not weights:
+        raise ValueError("当前训练 fold 没有 Tag 行，无法计算 pos_weight")
+    return weights, records
+
+
+def select_fold_image_keys(
+    all_dataframe: pd.DataFrame,
+    valid_image_keys: Iterable[str],
+    fold: int,
+    seed: int,
+    small: bool,
+    small_n: int,
+) -> Tuple[set[str], set[str]]:
+    """按图片级 overall_score // 5 做 5 折分层，严格隔离 train / val 图片。"""
+    valid_key_set = set(valid_image_keys)
+    split_dataframe = all_dataframe[
+        all_dataframe["image_key"].isin(valid_key_set)
+    ].drop_duplicates("image_key")
+    if len(split_dataframe) < 5:
+        raise ValueError("可用于分层切分的图片数少于 5")
+
+    labels = (split_dataframe["overall_score"].astype(float) // 5).astype(int)
+    indices = np.arange(len(split_dataframe))
+    splitter = StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
+    splits = list(splitter.split(indices, labels))
+    if fold < 0 or fold >= len(splits):
+        raise ValueError(f"--fold 必须在 [0, {len(splits) - 1}]，实际为 {fold}")
+    train_indices, val_indices = splits[fold]
+    image_keys = split_dataframe["image_key"].tolist()
+    train_keys = {image_keys[index] for index in train_indices}
+    val_keys = {image_keys[index] for index in val_indices}
+
+    if small:
+        if small_n < 5:
+            raise ValueError("--small-n 至少为 5，保证 train/val 都有图片")
+        rng = np.random.RandomState(seed)
+        train_count = min(max(1, int(small_n * 0.8)), len(train_keys))
+        val_count = min(max(1, small_n - train_count), len(val_keys))
+        train_keys = set(
+            rng.choice(sorted(train_keys), size=train_count, replace=False)
+        )
+        val_keys = set(
+            rng.choice(sorted(val_keys), size=val_count, replace=False)
+        )
+    if train_keys & val_keys:
+        raise RuntimeError("图片级 train/val 切分发生重叠")
+    return train_keys, val_keys
+
+
+class TwoPassImageDataset(Dataset):
+    """
+    图片级数据集。
+
+    每个 item 保留该图所有 Tag 行，确保图片级评分损失只在聚合所有 Tag 表征后计算。
+    """
+
+    def __init__(
+        self,
+        rows: pd.DataFrame,
+        image_targets: Mapping[str, ImageScoreTarget],
+    ) -> None:
+        self.samples: List[Dict[str, object]] = []
+        for image_key, group in rows.groupby("image_key", sort=False):
+            image_names = group["图像名称"].astype(str).unique().tolist()
+            if len(image_names) != 1:
+                raise ValueError(f"图片键 {image_key} 对应多个原始文件名: {image_names}")
+            target = image_targets[str(image_key)]
+            tag_rows = [
+                {
+                    "dimension": str(row.dimension),
+                    "tag": str(row.tag),
+                    "prompt": str(row.prompt_text),
+                    "target_text": str(row.target_text),
+                    "has_defect": float(row.has_defect),
+                }
+                for row in group.itertuples(index=False)
+            ]
+            if not tag_rows:
+                raise ValueError(f"图片 {image_key} 没有 Tag 行")
+            self.samples.append(
+                {
+                    "image_name": image_names[0],
+                    "image_key": str(image_key),
+                    "tag_rows": tag_rows,
+                    "gt_scores": torch.tensor(target.attributes, dtype=torch.float32),
+                    "gt_total_score": torch.tensor(
+                        target.total_score,
+                        dtype=torch.float32,
+                    ),
+                }
+            )
+        if not self.samples:
+            raise ValueError("图片级数据集为空")
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, index: int) -> Dict[str, object]:
+        return self.samples[index]
+
+
+def collate_two_pass_images(batch: Sequence[Dict[str, object]]) -> Dict[str, object]:
+    """图片级 batch 不扁平化，训练循环按 Tag 微批次显式展开。"""
+    return {"samples": list(batch)}
+
+
+def build_tag_plan(batch: Mapping[str, object]) -> Dict[str, object]:
+    """将图片 batch 展开为稳定顺序的 Tag 计划，但不复制评分监督。"""
+    samples = batch.get("samples")
+    if not isinstance(samples, list) or not samples:
+        raise TypeError("图片级 collate 必须返回非空 samples 列表")
+
+    image_names: List[str] = []
+    image_keys: List[str] = []
+    gt_scores: List[Tensor] = []
+    gt_total_scores: List[Tensor] = []
+    dimensions: List[str] = []
+    tags: List[str] = []
+    prompts: List[str] = []
+    target_texts: List[str] = []
+    has_defects: List[float] = []
+    image_indices: List[int] = []
+
+    for image_index, sample in enumerate(samples):
+        if not isinstance(sample, Mapping):
+            raise TypeError("samples 中每一项必须是 Mapping")
+        image_name = sample.get("image_name")
+        image_key = sample.get("image_key")
+        tag_rows = sample.get("tag_rows")
+        sample_scores = sample.get("gt_scores")
+        sample_total = sample.get("gt_total_score")
+        if (
+            not isinstance(image_name, str)
+            or not isinstance(image_key, str)
+            or not isinstance(tag_rows, list)
+            or not torch.is_tensor(sample_scores)
+            or not torch.is_tensor(sample_total)
+        ):
+            raise TypeError("图片样本字段类型不符合 TwoPassImageDataset 输出")
+        image_names.append(image_name)
+        image_keys.append(image_key)
+        gt_scores.append(sample_scores)
+        gt_total_scores.append(sample_total)
+        for tag_row in tag_rows:
+            if not isinstance(tag_row, Mapping):
+                raise TypeError("tag_rows 中每一项必须是 Mapping")
+            dimensions.append(str(tag_row["dimension"]))
+            tags.append(str(tag_row["tag"]))
+            prompts.append(str(tag_row["prompt"]))
+            target_texts.append(str(tag_row["target_text"]))
+            has_defects.append(float(tag_row["has_defect"]))
+            image_indices.append(image_index)
+
+    return {
+        "image_names": image_names,
+        "image_keys": image_keys,
+        "gt_scores": torch.stack(gt_scores),  # [B_img, 5]
+        "gt_total_scores": torch.stack(gt_total_scores),  # [B_img]
+        "dimensions": dimensions,
+        "tags": tags,
+        "prompts": prompts,
+        "target_texts": target_texts,
+        "has_defects": torch.tensor(has_defects, dtype=torch.float32),  # [T]
+        "image_indices": torch.tensor(image_indices, dtype=torch.long),  # [T]
+    }
+
+
+def prepare_image_evidence(
+    plan: Mapping[str, object],
+    pass1_records: Mapping[str, GroundingRecord],
+    teacher_cache: Mapping[str, Mapping[str, Tensor]],
+    device: torch.device,
+) -> Dict[str, object]:
+    """按图片读取一次完整 F4 网格、图节点和 Pass 1 文字摘要。"""
+    image_names = plan.get("image_names")
+    image_keys = plan.get("image_keys")
+    if not isinstance(image_names, list) or not isinstance(image_keys, list):
+        raise TypeError("tag plan 缺少图片名称或图片键列表")
+    pass1_texts = []
+    for image_key in image_keys:
+        record = pass1_records.get(str(image_key))
+        if record is None:
+            raise KeyError(f"Pass 1 缓存缺少图片 {image_key}")
+        pass1_texts.append(record.text)
+    f4, graph_nodes, sgin_scores = gather_grounded_two_pass_batch(
+        teacher_cache,
+        image_names,
+        device=device,
+        dtype=torch.float32,
+    )
+    return {
+        "pass1_texts": pass1_texts,
+        "f4": f4,  # [B_img, 2048, 7, 7]
+        "graph_nodes": graph_nodes,  # [B_img, 6, 512]
+        "sgin_scores": sgin_scores,  # [B_img, 5]
+    }
+
+
+def prepare_tag_microbatch(
+    plan: Mapping[str, object],
+    evidence: Mapping[str, object],
+    start: int,
+    stop: int,
+    device: torch.device,
+    tag_pos_weights: Optional[Mapping[str, float]],
+    train: bool,
+) -> Dict[str, object]:
+    """从图片级证据取出一个 Tag 微批次，保持 Tag→图片索引关系。"""
+    dimensions = plan["dimensions"]
+    tags = plan["tags"]
+    prompts = plan["prompts"]
+    target_texts = plan["target_texts"]
+    image_indices = plan["image_indices"]
+    has_defects = plan["has_defects"]
+    if not all(
+        isinstance(value, list)
+        for value in (dimensions, tags, prompts, target_texts)
+    ) or not torch.is_tensor(image_indices) or not torch.is_tensor(has_defects):
+        raise TypeError("tag plan 结构不完整")
+    if not (0 <= start < stop <= len(tags)):
+        raise ValueError(f"无效 Tag 微批次范围 [{start}, {stop})")
+
+    local_indices = image_indices[start:stop].to(device=device, dtype=torch.long)
+    pass1_texts = evidence["pass1_texts"]
+    if not isinstance(pass1_texts, list):
+        raise TypeError("图片证据缺少 Pass 1 文本摘要")
+    f4 = evidence["f4"]
+    graph_nodes = evidence["graph_nodes"]
+    sgin_scores = evidence["sgin_scores"]
+    if not all(torch.is_tensor(value) for value in (f4, graph_nodes, sgin_scores)):
+        raise TypeError("图片证据张量不完整")
+
+    local_tags = [str(tag) for tag in tags[start:stop]]
+    local_dimensions = [str(dimension) for dimension in dimensions[start:stop]]
+    local_prompts = [str(prompt) for prompt in prompts[start:stop]]
+    tag_queries = [
+        (
+            f"当前 Tag 查询：维度={dimension}；标签={tag}。"
+            "请直接从完整空间 Patch 网格与 SGIN 语义图证据中选择相关证据进行核验。"
+        )
+        for dimension, tag in zip(local_dimensions, local_tags)
+    ]
+    prepared: Dict[str, object] = {
+        "T1_text": [str(pass1_texts[int(index)]) for index in local_indices.tolist()],
+        "tag_query": tag_queries,
+        "secondary_prompt": local_prompts,
+        "sgin_f4": f4.index_select(0, local_indices),  # [B_tag, 2048, 7, 7]
+        "graph_nodes": graph_nodes.index_select(0, local_indices),  # [B_tag, 6, 512]
+        "sgin_scores": sgin_scores.index_select(0, local_indices),  # [B_tag, 5]
+        "tags": local_tags,
+        "image_indices": local_indices,
+    }
+    if train:
+        prepared["target_text"] = [str(text) for text in target_texts[start:stop]]
+        prepared["has_defect"] = has_defects[start:stop].to(device=device)
+        if tag_pos_weights is None:
+            raise ValueError("训练阶段必须提供 tag_pos_weights")
+        missing_tags = [tag for tag in local_tags if tag not in tag_pos_weights]
+        if missing_tags:
+            raise KeyError(f"Tag 缺少 pos_weight，前几个: {missing_tags[:5]}")
+        prepared["tag_pos_weight"] = torch.tensor(
+            [tag_pos_weights[tag] for tag in local_tags],
+            dtype=torch.float32,
+            device=device,
+        )
+    return prepared
+
+
+def forward_grounded_two_pass(
+    model: GroundedTwoPassCollaborativeFramework,
+    prepared: Mapping[str, object],
+    train: bool,
+    generate_text: bool = False,
+    max_new_tokens: int = 128,
+):
+    """调用主模型，确保训练和验证均使用完整 F4 Patch MIL 路径。"""
+    return model.forward_pass2(
+        T1_text=prepared["T1_text"],  # type: ignore[arg-type]
+        tag_query=prepared["tag_query"],  # type: ignore[arg-type]
+        sgin_f4=prepared["sgin_f4"],  # type: ignore[arg-type]
+        graph_nodes=prepared["graph_nodes"],  # type: ignore[arg-type]
+        sgin_scores=prepared["sgin_scores"],  # type: ignore[arg-type]
+        secondary_prompt=prepared["secondary_prompt"],  # type: ignore[arg-type]
+        target_text=prepared.get("target_text") if train else None,  # type: ignore[arg-type]
+        has_defect=prepared.get("has_defect") if train else None,  # type: ignore[arg-type]
+        tag_pos_weight=prepared.get("tag_pos_weight") if train else None,  # type: ignore[arg-type]
+        generate_text=generate_text,
+        max_new_tokens=max_new_tokens,
+        generation_kwargs={"do_sample": False, "use_cache": True},
+    )
+
+
+@dataclass(frozen=True)
+class RngState:
+    """用于 score-gradient replay 的随机状态快照。"""
+
+    cpu_state: Tensor
+    cuda_state: Optional[Tensor]
+
+
+def capture_rng_state(device: torch.device) -> RngState:
+    """捕获 Tag 前向前的 RNG，重算时保证 LoRA dropout 使用相同掩码。"""
+    cuda_state = (
+        torch.cuda.get_rng_state(device=device)
+        if device.type == "cuda"
+        else None
+    )
+    return RngState(cpu_state=torch.get_rng_state(), cuda_state=cuda_state)
+
+
+def restore_rng_state(state: RngState, device: torch.device) -> None:
+    """恢复 RNG 状态以精确重算 Tag 特征。"""
+    torch.set_rng_state(state.cpu_state)
+    if device.type == "cuda":
+        if state.cuda_state is None:
+            raise RuntimeError("CUDA replay 缺少 CUDA RNG state")
+        torch.cuda.set_rng_state(state.cuda_state, device=device)
+
+
+@dataclass(frozen=True)
+class ReplaySlice:
+    """一个 Tag 微批次的范围和首次前向 RNG 状态。"""
+
+    start: int
+    stop: int
+    rng_state: RngState
+
+
+def _safe_correlation(left: np.ndarray, right: np.ndarray, rank: bool) -> float:
+    """无额外 SciPy 依赖的 Pearson / Spearman。"""
+    if left.size < 2:
+        return float("nan")
+    left_values = pd.Series(left).rank().to_numpy() if rank else left
+    right_values = pd.Series(right).rank().to_numpy() if rank else right
+    if np.isclose(np.std(left_values), 0.0) or np.isclose(np.std(right_values), 0.0):
+        return float("nan")
+    return float(np.corrcoef(left_values, right_values)[0, 1])
+
+
+def _regression_metrics(
+    predictions: np.ndarray,
+    targets: np.ndarray,
+    prefix: str,
+) -> Dict[str, float]:
+    """计算一个图片级标量回归目标的指标。"""
+    errors = predictions - targets
+    return {
+        f"{prefix}_MAE": float(np.mean(np.abs(errors))),
+        f"{prefix}_RMSE": float(np.sqrt(np.mean(np.square(errors)))),
+        f"{prefix}_SROCC": _safe_correlation(predictions, targets, rank=True),
+        f"{prefix}_PLCC": _safe_correlation(predictions, targets, rank=False),
+    }
+
+
+def calculate_validation_metrics(
+    pred_scores: np.ndarray,
+    gt_scores: np.ndarray,
+    pred_totals: np.ndarray,
+    gt_totals: np.ndarray,
+    tag_logits: np.ndarray,
+    tag_targets: np.ndarray,
+) -> Dict[str, float]:
+    """报告图片级评分指标和 Tag 行级二分类指标。"""
+    if pred_scores.shape != gt_scores.shape or pred_scores.ndim != 2:
+        raise ValueError("图片级 pred_scores 与 gt_scores 必须是相同的 [N, 5]")
+    metrics: Dict[str, float] = {}
+    for index, attribute_name in enumerate(ATTRIBUTE_COLUMNS):
+        metrics.update(
+            _regression_metrics(
+                pred_scores[:, index],
+                gt_scores[:, index],
+                prefix=f"Val_Image_Attr_{attribute_name}",
+            )
+        )
+    metrics.update(
+        _regression_metrics(pred_totals, gt_totals, prefix="Val_Image_Total")
+    )
+    probabilities = 1.0 / (1.0 + np.exp(-np.clip(tag_logits, -80.0, 80.0)))
+    predictions = probabilities >= 0.5
+    targets = tag_targets.astype(bool)
+    true_positive = int(np.logical_and(predictions, targets).sum())
+    false_positive = int(np.logical_and(predictions, ~targets).sum())
+    false_negative = int(np.logical_and(~predictions, targets).sum())
+    denominator = 2 * true_positive + false_positive + false_negative
+    metrics["Val_Tag_F1"] = (
+        float(2 * true_positive / denominator) if denominator else 0.0
+    )
+    metrics["Val_Tag_BCE"] = float(
+        F.binary_cross_entropy_with_logits(
+            torch.from_numpy(tag_logits.astype(np.float32)),
+            torch.from_numpy(tag_targets.astype(np.float32)),
+        ).item()
+    )
+    metrics["Val_Images"] = float(len(pred_totals))
+    metrics["Val_TagRows"] = float(len(tag_logits))
+    return metrics
+
+
+class QwenPass2TextBatchBuilder:
+    """
+    用 Qwen chat template 构造无泄漏 labels。
+
+    评分表征仅池化 user prompt 与 assistant header，绝不读取 target_text token。
+    """
+
+    def __init__(self, processor: AutoProcessor) -> None:
+        self.processor = processor
+        self.tokenizer = processor.tokenizer
+
+    def _encode(self, text: str) -> List[int]:
+        encoded = self.tokenizer(
+            text,
+            add_special_tokens=False,
+            return_attention_mask=False,
+        )
+        input_ids = encoded["input_ids"]
+        if input_ids and isinstance(input_ids[0], list):
+            input_ids = input_ids[0]
+        return [int(token_id) for token_id in input_ids]
+
+    @staticmethod
+    def _user_text(pass1_text: str, prompt: str) -> str:
+        return (
+            "初步视觉候选证据（Pass 1）：\n"
+            f"{pass1_text}\n\n"
+            "当前单缺陷诊断任务（Pass 2）：\n"
+            f"{prompt}\n\n"
+            "专家软提示已融合候选区域的局部视觉特征与 SGIN 语义图证据。"
+            "请仅根据可见证据给出准确、简洁的最终诊断。"
+        )
+
+    def _chat_text(
+        self,
+        pass1_text: str,
+        prompt: str,
+        target_text: Optional[str],
+    ) -> Tuple[List[int], Optional[List[int]], List[int]]:
+        user_message = {
+            "role": "user",
+            "content": [{"type": "text", "text": self._user_text(pass1_text, prompt)}],
+        }
+        generation_prefix = self.processor.apply_chat_template(
+            [user_message],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        prefix_ids = self._encode(generation_prefix)
+        if target_text is None:
+            return prefix_ids, None, [1] * len(prefix_ids)
+
+        full_messages = [
+            user_message,
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": target_text}],
+            },
+        ]
+        full_text = self.processor.apply_chat_template(
+            full_messages,
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+        full_ids = self._encode(full_text)
+        if full_ids[: len(prefix_ids)] != prefix_ids:
+            raise RuntimeError(
+                "Qwen chat template 的 generation prefix 不是完整训练文本的前缀；"
+                "无法安全构造无泄漏 labels"
+            )
+        labels = [-100] * len(prefix_ids) + full_ids[len(prefix_ids) :]
+        score_mask = [1] * len(prefix_ids) + [0] * (
+            len(full_ids) - len(prefix_ids)
+        )
+        return full_ids, labels, score_mask
+
+    def __call__(
+        self,
+        pass1_texts: Sequence[str],
+        prompts: Sequence[str],
+        target_texts: Optional[Sequence[str]],
+    ) -> Mapping[str, Tensor]:
+        if len(pass1_texts) != len(prompts):
+            raise ValueError("pass1_texts 与 prompts 数量必须一致")
+        if target_texts is not None and len(target_texts) != len(pass1_texts):
+            raise ValueError("target_texts 与 pass1_texts 数量必须一致")
+
+        encoded_rows: List[List[int]] = []
+        label_rows: List[Optional[List[int]]] = []
+        score_masks: List[List[int]] = []
+        for index, (pass1_text, prompt) in enumerate(zip(pass1_texts, prompts)):
+            target_text = target_texts[index] if target_texts is not None else None
+            token_ids, labels, score_mask = self._chat_text(
+                pass1_text=pass1_text,
+                prompt=prompt,
+                target_text=target_text,
+            )
+            encoded_rows.append(token_ids)
+            label_rows.append(labels)
+            score_masks.append(score_mask)
+
+        maximum = max(len(row) for row in encoded_rows)
+        pad_token_id = self.tokenizer.pad_token_id
+        if pad_token_id is None:
+            pad_token_id = self.tokenizer.eos_token_id
+        if pad_token_id is None:
+            raise ValueError("Qwen tokenizer 必须定义 pad_token_id 或 eos_token_id")
+
+        batch_size = len(encoded_rows)
+        input_ids = torch.full((batch_size, maximum), int(pad_token_id), dtype=torch.long)
+        attention_mask = torch.zeros_like(input_ids)
+        score_attention_mask = torch.zeros_like(input_ids)
+        labels_tensor = (
+            torch.full((batch_size, maximum), -100, dtype=torch.long)
+            if target_texts is not None
+            else None
+        )
+        left_padding = self.tokenizer.padding_side == "left"
+        for row_index, token_ids in enumerate(encoded_rows):
+            start = maximum - len(token_ids) if left_padding else 0
+            stop = start + len(token_ids)
+            input_ids[row_index, start:stop] = torch.tensor(token_ids, dtype=torch.long)
+            attention_mask[row_index, start:stop] = 1
+            score_attention_mask[row_index, start:stop] = torch.tensor(
+                score_masks[row_index],
+                dtype=torch.long,
+            )
+            if labels_tensor is not None:
+                row_labels = label_rows[row_index]
+                if row_labels is None:
+                    raise RuntimeError("监督训练缺少 labels")
+                labels_tensor[row_index, start:stop] = torch.tensor(
+                    row_labels,
+                    dtype=torch.long,
+                )
+        result: Dict[str, Tensor] = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "score_attention_mask": score_attention_mask,
+        }
+        if labels_tensor is not None:
+            result["labels"] = labels_tensor
+        return result
+
+
+def prepare_model(
+    args: argparse.Namespace,
+    device: torch.device,
+) -> Tuple[GroundedTwoPassCollaborativeFramework, AutoProcessor]:
+    """加载 Qwen、配置文本 LoRA，并组装空间 Grounded 主模型。"""
+    processor = AutoProcessor.from_pretrained(args.model_id)
+    processor.tokenizer.padding_side = "left"
+    qwen_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    base_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+        args.model_id,
+        torch_dtype=qwen_dtype,
+    )
+    if hasattr(base_model.config, "text_config") and hasattr(base_model.config.text_config, "hidden_size"):
+        d_vl = int(base_model.config.text_config.hidden_size)
+    else:
+        d_vl = int(base_model.config.hidden_size)
+    lora_config = LoraConfig(
+        r=args.lora_rank,
+        lora_alpha=args.lora_rank * 2,
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+        lora_dropout=args.lora_dropout,
+        bias="none",
+        task_type="CAUSAL_LM",
+    )
+    base_model = get_peft_model(base_model, lora_config)
+    base_model.config.use_cache = False
+    if hasattr(base_model, "gradient_checkpointing_enable"):
+        base_model.gradient_checkpointing_enable()
+    if hasattr(base_model, "enable_input_require_grads"):
+        base_model.enable_input_require_grads()
+
+    framework = GroundedTwoPassCollaborativeFramework(
+        vlm_model=base_model,
+        tokenizer=processor.tokenizer,
+        d_sgin=args.d_sgin,
+        d_vl=d_vl,
+        d_f4=args.d_f4,
+        num_prefix_tokens=args.num_prefix_tokens,
+        mil_attention_dim=args.mil_attention_dim,
+        adapter_hidden_dim=args.adapter_hidden_dim,
+        lambda_score=args.lambda_score,
+        lambda_total=args.lambda_total,
+        lambda_tag=args.lambda_tag,
+        lambda_kd=args.lambda_kd,
+        lambda_align=args.lambda_align,
+        pass2_text_batch_builder=QwenPass2TextBatchBuilder(processor),
+    ).to(device)
+    frozen_visual_parameters = 0
+    for name, parameter in framework.vlm_model.named_parameters():
+        if "visual" in name:
+            parameter.requires_grad = False
+            frozen_visual_parameters += parameter.numel()
+    print(
+        f"[Model] Qwen hidden={d_vl}, LoRA r={args.lora_rank}, "
+        f"冻结视觉参数={frozen_visual_parameters:,}"
+    )
+    return framework, processor
+
+
+def _add_weighted_components(
+    accumulator: Dict[str, float],
+    components: Mapping[str, Tensor],
+    weight: float,
+) -> None:
+    """将 Tag 微批次均值按样本数权重累积为图片 batch 均值。"""
+    for name, value in components.items():
+        accumulator[name] += float(value.detach().float().item()) * weight
+
+
+def train_epoch(
+    model: GroundedTwoPassCollaborativeFramework,
+    dataloader: DataLoader,
+    pass1_records: Mapping[str, GroundingRecord],
+    teacher_cache: Mapping[str, Mapping[str, Tensor]],
+    optimizer: AdamW,
+    scheduler,
+    device: torch.device,
+    epoch: int,
+    max_train_steps: int,
+    tag_micro_batch_size: int,
+    tag_pos_weights: Mapping[str, float],
+    score_gradient_mode: str,
+    step_offset: int,
+    step_log_fn: Optional[Callable[[Dict[str, float], int], None]] = None,
+) -> Tuple[Dict[str, float], int]:
+    """
+    训练一个 epoch。
+
+    ``replay`` 模式先对 Tag 文本/分类损失反向传播，再从聚合后的图片级评分损失获取
+    dL/d(Tag feature)，以相同 RNG 重算 Tag 微批次并回传该梯度。这样在显存只保留
+    一个 Qwen 微批次图的前提下，图片级评分仍可端到端训练 Dense Patch MIL、
+    Soft Prompt 与 Qwen。
+    """
+    if tag_micro_batch_size <= 0:
+        raise ValueError("tag_micro_batch_size 必须为正整数")
+    if score_gradient_mode not in {"replay", "detached"}:
+        raise ValueError("score_gradient_mode 必须是 replay 或 detached")
+
+    model.train()
+    running_losses: Dict[str, float] = defaultdict(float)
+    completed_steps = 0
+    autocast_enabled = device.type == "cuda"
+    progress = tqdm(dataloader, desc=f"Train epoch {epoch}", leave=False)
+    for _, batch in enumerate(progress):
+        if max_train_steps > 0 and completed_steps >= max_train_steps:
+            break
+        plan = build_tag_plan(batch)
+        evidence = prepare_image_evidence(
+            plan=plan,
+            pass1_records=pass1_records,
+            teacher_cache=teacher_cache,
+            device=device,
+        )
+        tags = plan["tags"]
+        image_indices = plan["image_indices"]
+        gt_scores = plan["gt_scores"]
+        gt_total_scores = plan["gt_total_scores"]
+        if (
+            not isinstance(tags, list)
+            or not torch.is_tensor(image_indices)
+            or not torch.is_tensor(gt_scores)
+            or not torch.is_tensor(gt_total_scores)
+        ):
+            raise TypeError("tag plan 缺少训练所需字段")
+        total_tags = len(tags)
+        if total_tags == 0:
+            raise RuntimeError("当前图片 batch 没有 Tag")
+
+        optimizer.zero_grad(set_to_none=True)
+        tag_features: List[Tensor] = []
+        replay_slices: List[ReplaySlice] = []
+        batch_components: Dict[str, float] = defaultdict(float)
+        tag_loss_value = 0.0
+        for start in range(0, total_tags, tag_micro_batch_size):
+            stop = min(start + tag_micro_batch_size, total_tags)
+            if score_gradient_mode == "replay":
+                replay_slices.append(
+                    ReplaySlice(start, stop, capture_rng_state(device))
+                )
+            prepared = prepare_tag_microbatch(
+                plan=plan,
+                evidence=evidence,
+                start=start,
+                stop=stop,
+                device=device,
+                tag_pos_weights=tag_pos_weights,
+                train=True,
+            )
+            with torch.autocast(
+                device_type=device.type,
+                dtype=torch.bfloat16,
+                enabled=autocast_enabled,
+            ):
+                output = forward_grounded_two_pass(
+                    model,
+                    prepared,
+                    train=True,
+                )
+                if output.loss is None:
+                    raise RuntimeError("Tag 微批次没有返回语言/分类损失")
+                micro_weight = (stop - start) / total_tags
+                weighted_tag_loss = output.loss * micro_weight
+            weighted_tag_loss.backward()
+            tag_features.append(output.tag_feature.detach())
+            tag_loss_value += float(weighted_tag_loss.detach().float().item())
+            _add_weighted_components(
+                batch_components,
+                output.loss_components,
+                micro_weight,
+            )
+
+        post_tag_rng_state = capture_rng_state(device)
+        feature_bank = torch.cat(tag_features, dim=0).detach().requires_grad_(True)
+        # [T, D_vl]，只在图片级 loss 图中保留轻量 Tag 表征。
+        with torch.autocast(
+            device_type=device.type,
+            dtype=torch.bfloat16,
+            enabled=autocast_enabled,
+        ):
+            image_loss, image_components, _, _, _ = model.compute_image_score_loss(
+                tag_features=feature_bank,
+                image_indices=image_indices.to(device=device),
+                num_images=len(plan["image_names"]),  # type: ignore[arg-type]
+                gt_scores=gt_scores.to(device=device),
+                gt_total_scores=gt_total_scores.to(device=device),
+                teacher_scores=evidence["sgin_scores"],  # type: ignore[arg-type]
+            )
+        image_loss.backward()
+        feature_gradients = feature_bank.grad
+        if feature_gradients is None:
+            raise RuntimeError("图片级评分损失没有产生 Tag feature 梯度")
+
+        if score_gradient_mode == "replay":
+            for replay_slice in replay_slices:
+                restore_rng_state(replay_slice.rng_state, device)
+                # replay 只需要 tag_feature：train=False 时序列不含答案 token，
+                # 池化位置与训练一致，省掉 lm_head 投影与语言 CE 的前向开销。
+                prepared = prepare_tag_microbatch(
+                    plan=plan,
+                    evidence=evidence,
+                    start=replay_slice.start,
+                    stop=replay_slice.stop,
+                    device=device,
+                    tag_pos_weights=tag_pos_weights,
+                    train=False,
+                )
+                with torch.autocast(
+                    device_type=device.type,
+                    dtype=torch.bfloat16,
+                    enabled=autocast_enabled,
+                ):
+                    replay_output = forward_grounded_two_pass(
+                        model,
+                        prepared,
+                        train=False,
+                    )
+                    feature_gradient = feature_gradients[
+                        replay_slice.start : replay_slice.stop
+                    ].to(dtype=replay_output.tag_feature.dtype)
+                    replay_objective = torch.sum(
+                        replay_output.tag_feature * feature_gradient
+                    )
+                replay_objective.backward()
+            restore_rng_state(post_tag_rng_state, device)
+
+        torch.nn.utils.clip_grad_norm_(
+            [parameter for parameter in model.parameters() if parameter.requires_grad],
+            max_norm=1.0,
+        )
+        optimizer.step()
+        scheduler.step()
+        completed_steps += 1
+
+        total_loss_value = tag_loss_value + float(image_loss.detach().float().item())
+        running_losses["loss_total"] += total_loss_value
+        running_losses["loss_tag_stage"] += tag_loss_value
+        for name, value in batch_components.items():
+            running_losses[name] += value
+        for name, value in image_components.items():
+            running_losses[name] += float(value.detach().float().item())
+
+        progress.set_postfix(
+            loss=f"{total_loss_value:.4f}",
+            lr=f"{optimizer.param_groups[0]['lr']:.2e}",
+            tags=total_tags,
+        )
+        if step_log_fn is not None:
+            step_log_fn(
+                {
+                    "loss": total_loss_value,
+                    "loss_tag_stage": tag_loss_value,
+                    **batch_components,
+                    **{
+                        name: float(value.detach().float().item())
+                        for name, value in image_components.items()
+                    },
+                    "lr": optimizer.param_groups[0]["lr"],
+                },
+                step_offset + completed_steps,
+            )
+
+    if completed_steps == 0:
+        raise RuntimeError("训练 DataLoader 没有产生任何图片 batch")
+    return (
+        {name: value / completed_steps for name, value in running_losses.items()},
+        completed_steps,
+    )
+
+
+@torch.no_grad()
+def evaluate_epoch(
+    model: GroundedTwoPassCollaborativeFramework,
+    dataloader: DataLoader,
+    pass1_records: Mapping[str, GroundingRecord],
+    teacher_cache: Mapping[str, Mapping[str, Tensor]],
+    device: torch.device,
+    tag_micro_batch_size: int,
+    max_val_batches: int,
+    gen_eval_batches: int,
+    max_new_tokens: int,
+) -> Tuple[Dict[str, float], List[Dict[str, str]]]:
+    """评估图片级评分和 Tag 级诊断；生成仅覆盖有限个 Tag 微批次。"""
+    if tag_micro_batch_size <= 0:
+        raise ValueError("tag_micro_batch_size 必须为正整数")
+    model.eval()
+    pred_scores, gt_scores = [], []
+    pred_totals, gt_totals = [], []
+    tag_logits, tag_targets = [], []
+    generations: List[Dict[str, str]] = []
+    generated_microbatches = 0
+    autocast_enabled = device.type == "cuda"
+
+    for batch_index, batch in enumerate(tqdm(dataloader, desc="Validation", leave=False)):
+        if max_val_batches > 0 and batch_index >= max_val_batches:
+            break
+        plan = build_tag_plan(batch)
+        evidence = prepare_image_evidence(
+            plan=plan,
+            pass1_records=pass1_records,
+            teacher_cache=teacher_cache,
+            device=device,
+        )
+        tags = plan["tags"]
+        image_indices = plan["image_indices"]
+        has_defects = plan["has_defects"]
+        image_keys = plan["image_keys"]
+        gt_score_batch = plan["gt_scores"]
+        gt_total_batch = plan["gt_total_scores"]
+        if (
+            not isinstance(tags, list)
+            or not torch.is_tensor(image_indices)
+            or not torch.is_tensor(has_defects)
+            or not isinstance(image_keys, list)
+            or not torch.is_tensor(gt_score_batch)
+            or not torch.is_tensor(gt_total_batch)
+        ):
+            raise TypeError("验证 Tag plan 不完整")
+
+        tag_features: List[Tensor] = []
+        batch_tag_logits: List[Tensor] = []
+        for start in range(0, len(tags), tag_micro_batch_size):
+            stop = min(start + tag_micro_batch_size, len(tags))
+            prepared = prepare_tag_microbatch(
+                plan=plan,
+                evidence=evidence,
+                start=start,
+                stop=stop,
+                device=device,
+                tag_pos_weights=None,
+                train=False,
+            )
+            should_generate = generated_microbatches < gen_eval_batches
+            with torch.autocast(
+                device_type=device.type,
+                dtype=torch.bfloat16,
+                enabled=autocast_enabled,
+            ):
+                output = forward_grounded_two_pass(
+                    model,
+                    prepared,
+                    train=False,
+                    generate_text=should_generate,
+                    max_new_tokens=max_new_tokens,
+                )
+            tag_features.append(output.tag_feature)
+            batch_tag_logits.append(output.tag_logits)
+            if should_generate:
+                generated_microbatches += 1
+                if output.generated_text is not None:
+                    local_image_indices = prepared["image_indices"]
+                    if not torch.is_tensor(local_image_indices):
+                        raise TypeError("prepared batch 缺少 image_indices")
+                    for local_index, (tag, generated_text) in enumerate(
+                        zip(prepared["tags"], output.generated_text)  # type: ignore[arg-type]
+                    ):
+                        image_index = int(local_image_indices[local_index].item())
+                        generations.append(
+                            {
+                                "image_key": str(image_keys[image_index]),
+                                "tag": str(tag),
+                                "generated_text": generated_text,
+                            }
+                        )
+
+        all_tag_features = torch.cat(tag_features, dim=0)  # [T, D_vl]
+        # 聚合头与评分头是 fp32，而 autocast 内的 tag_feature 是 bf16，必须同上下文聚合
+        with torch.autocast(
+            device_type=device.type,
+            dtype=torch.bfloat16,
+            enabled=autocast_enabled,
+        ):
+            image_features, _ = model.aggregate_tag_features(
+                tag_features=all_tag_features,
+                image_indices=image_indices.to(device=device),
+                num_images=len(image_keys),
+            )
+            score_batch, total_batch = model.predict_image_scores(image_features)
+        pred_scores.append(score_batch.float().cpu().numpy())
+        pred_totals.append(total_batch.float().cpu().numpy())
+        gt_scores.append(gt_score_batch.float().cpu().numpy())
+        gt_totals.append(gt_total_batch.float().cpu().numpy())
+        tag_logits.append(torch.cat(batch_tag_logits, dim=0).float().cpu().numpy())
+        tag_targets.append(has_defects.float().cpu().numpy())
+
+    if not pred_scores:
+        raise RuntimeError("验证 DataLoader 没有产生任何图片 batch")
+    metrics = calculate_validation_metrics(
+        pred_scores=np.concatenate(pred_scores, axis=0),
+        gt_scores=np.concatenate(gt_scores, axis=0),
+        pred_totals=np.concatenate(pred_totals, axis=0),
+        gt_totals=np.concatenate(gt_totals, axis=0),
+        tag_logits=np.concatenate(tag_logits, axis=0),
+        tag_targets=np.concatenate(tag_targets, axis=0),
+    )
+    model.train()
+    return metrics, generations
+
+
+def save_checkpoint(
+    output_dir: str,
+    model: GroundedTwoPassCollaborativeFramework,
+    processor: AutoProcessor,
+    optimizer: AdamW,
+    scheduler,
+    epoch: int,
+    metrics: Mapping[str, float],
+    args: argparse.Namespace,
+) -> None:
+    """保存 LoRA 和完整自定义空间/聚合模块状态。"""
+    os.makedirs(output_dir, exist_ok=True)
+    model.vlm_model.save_pretrained(output_dir)
+    processor.save_pretrained(output_dir)
+    custom_state = {
+        name: tensor.detach().cpu()
+        for name, tensor in model.state_dict().items()
+        if not name.startswith("vlm_model.")
+    }
+    torch.save(
+        {
+            "architecture": "grounded_two_pass_v2",
+            "custom_state": custom_state,
+            "epoch": epoch,
+            "metrics": dict(metrics),
+            "args": vars(args),
+        },
+        os.path.join(output_dir, "grounded_two_pass_heads.pt"),
+    )
+    torch.save(
+        {
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "epoch": epoch,
+        },
+        os.path.join(output_dir, "trainer_state.pt"),
+    )
+
+
+_swanlab_logger = None
+
+
+def _init_swanlab(args: argparse.Namespace, run_dir: str) -> None:
+    """按显式开关初始化 SwanLab；初始化失败必须显式显示原因。"""
+    global _swanlab_logger
+    if args.no_swanlab:
+        return
+    try:
+        import swanlab
+    except ImportError as error:
+        raise RuntimeError(
+            "未安装 swanlab；请安装后运行，或传入 --no-swanlab"
+        ) from error
+    name = args.swanlab_name or os.path.basename(run_dir)
+    _swanlab_logger = swanlab.init(
+        project=args.swanlab_project,
+        name=name,
+        config=vars(args),
+        mode="cloud",
+        logdir=run_dir,
+    )
+
+
+def _log_to_swanlab(metrics: Mapping[str, float], step: int, prefix: str) -> None:
+    """向已初始化的 SwanLab 写入标量。"""
+    if _swanlab_logger is None:
+        return
+    _swanlab_logger.log({f"{prefix}/{name}": value for name, value in metrics.items()}, step=step)
+
+
+def _finish_swanlab() -> None:
+    """正常结束 SwanLab 运行。"""
+    global _swanlab_logger
+    if _swanlab_logger is not None:
+        _swanlab_logger.finish()
+        _swanlab_logger = None
+
+
+def _teacher_manifest_path(teacher_cache: str) -> str:
+    return teacher_cache + ".manifest.json"
+
+
+def validate_teacher_provenance(
+    teacher_cache: str,
+    fold: int,
+    allow_unverified: bool,
+) -> None:
+    """
+    防止 Fold k 训练误用 Fold 0 教师。
+
+    manifest 由 sgin_teacher.py 导出。若显式允许未验证缓存，仍会打印明显警告。
+    """
+    manifest_path = _teacher_manifest_path(teacher_cache)
+    if not os.path.isfile(manifest_path):
+        if allow_unverified:
+            print(f"[Teacher] 警告：未找到 manifest，跳过 Fold 来源校验: {manifest_path}")
+            return
+        raise FileNotFoundError(
+            f"找不到教师 manifest: {manifest_path}。为避免 Fold 教师泄漏，请重新运行 "
+            "sgin_teacher.py，或明确传入 --allow-unverified-teacher-cache。"
+        )
+    with open(manifest_path, "r", encoding="utf-8") as file:
+        manifest = json.load(file)
+    if not isinstance(manifest, Mapping):
+        raise ValueError(f"教师 manifest 格式无效: {manifest_path}")
+    checkpoint = str(manifest.get("checkpoint", ""))
+    expected_fold = f"fold{fold}".lower()
+    if expected_fold not in checkpoint.lower():
+        raise ValueError(
+            f"教师缓存可能与训练 Fold 不一致：训练 fold={fold}，"
+            f"但 manifest checkpoint={checkpoint!r} 未包含 {expected_fold}。"
+            "请使用同一 Fold 的 SGIN checkpoint 重新导出缓存，不能仅通过重命名 cache 绕过检查。"
+        )
+
+
+def ensure_dense_patch_cache_coverage(
+    image_keys: Iterable[str],
+    pass1_records: Mapping[str, GroundingRecord],
+    teacher_cache: Mapping[str, Mapping[str, Tensor]],
+) -> None:
+    """在模型加载前检查 Pass 1 文本、完整 F4、图节点和教师 logits 的覆盖。"""
+    keys = sorted(set(image_keys))
+    missing_pass1 = [key for key in keys if key not in pass1_records]
+    missing_teacher = [key for key in keys if key not in teacher_cache]
+    invalid_teacher = [
+        key
+        for key in keys
+        if key in teacher_cache
+        and not {"F4", "graph_nodes", "attr_logits"}.issubset(teacher_cache[key])
+    ]
+    if missing_pass1:
+        raise KeyError(
+            f"Pass 1 缓存缺少 {len(missing_pass1)} 张图，前几个: {missing_pass1[:5]}"
+        )
+    if missing_teacher:
+        raise KeyError(
+            f"SGIN 缓存缺少 {len(missing_teacher)} 张图，前几个: {missing_teacher[:5]}"
+        )
+    if invalid_teacher:
+        raise KeyError(
+            f"SGIN 缓存有 {len(invalid_teacher)} 张图缺少 F4/graph_nodes/attr_logits，"
+            f"前几个: {invalid_teacher[:5]}；请重新运行 sgin_teacher.py"
+        )
+
+
+def _export_teacher_cache_if_missing(args: argparse.Namespace) -> None:
+    """缓存缺失时显式调用同目录 SGIN 导出脚本。"""
+    if os.path.isfile(args.teacher_cache):
+        return
+    if args.fold != 0 and not args.teacher_checkpoint:
+        raise FileNotFoundError(
+            f"缺少 Fold {args.fold} 教师缓存: {args.teacher_cache}。"
+            "为避免跨 Fold 泄漏，必须通过 --teacher-checkpoint 指定对应 Fold 的 SGIN 权重。"
+        )
+    command = [
+        sys.executable,
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "sgin_teacher.py"),
+        "--out",
+        args.teacher_cache,
+    ]
+    if args.teacher_checkpoint:
+        command.extend(["--checkpoint", args.teacher_checkpoint])
+    print(f"[Teacher] 缓存不存在，开始导出: {args.teacher_cache}")
+    subprocess.run(command, check=True)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="训练空间 Grounded Two-Pass Small-Teaches-Large 模型"
+    )
+    parser.add_argument("--model-id", default=DEFAULT_MODEL_ID)
+    parser.add_argument(
+        "--per-defect-csv",
+        default="/workspace/data/csv_data/005sketch_stage1_per_defect_train_002.csv",
+    )
+    parser.add_argument("--all-csv", default="/workspace/data/csv_data/all.csv")
+    parser.add_argument(
+        "--pass1-cache",
+        default="/workspace/cache/pass1_grounding.json",
+    )
+    parser.add_argument(
+        "--teacher-cache",
+        default=None,
+        help="默认按 --fold 使用 /workspace/cache/sgin_teacher_fold<fold>.pt",
+    )
+    parser.add_argument(
+        "--teacher-checkpoint",
+        default=None,
+        help="教师缓存不存在时用于导出的对应 Fold SGIN checkpoint",
+    )
+    parser.add_argument(
+        "--allow-unverified-teacher-cache",
+        action="store_true",
+        help="允许不存在 manifest 的旧教师缓存；会失去 Fold 泄漏防护",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default="/app/trained_models/two_pass_collaborative",
+    )
+    parser.add_argument("--fold", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=1,
+        help="每个 optimizer step 的图片数；不是 Tag 行数",
+    )
+    parser.add_argument(
+        "--tag-micro-batch-size",
+        type=int,
+        default=4,
+        help="每次 Qwen 前向处理的 Tag 行数；每图前向次数约为 2*ceil(25/该值)",
+    )
+    parser.add_argument(
+        "--score-gradient-mode",
+        choices=("replay", "detached"),
+        default="replay",
+        help="replay 端到端回传图片级评分梯度；detached 是省时但不回传的消融模式",
+    )
+    parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--lr", type=float, default=8e-5)
+    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--lora-rank", type=int, default=64)
+    parser.add_argument("--lora-dropout", type=float, default=0.05)
+    parser.add_argument("--warmup-ratio", type=float, default=0.01)
+    parser.add_argument(
+        "--scheduler-type",
+        choices=("constant", "linear"),
+        default="constant",
+    )
+    parser.add_argument("--d-sgin", type=int, default=512)
+    parser.add_argument("--d-f4", type=int, default=2048)
+    parser.add_argument("--mil-attention-dim", type=int, default=256)
+    parser.add_argument("--adapter-hidden-dim", type=int, default=1024)
+    parser.add_argument("--num-prefix-tokens", type=int, default=8)
+    parser.add_argument("--lambda-score", type=float, default=1.5)
+    parser.add_argument("--lambda-total", type=float, default=0.5)
+    parser.add_argument("--lambda-tag", type=float, default=0.3)
+    parser.add_argument("--lambda-kd", type=float, default=0.2)
+    parser.add_argument("--lambda-align", type=float, default=0.1)
+    parser.add_argument("--tag-pos-weight-smoothing", type=float, default=1.0)
+    parser.add_argument("--tag-pos-weight-max", type=float, default=10.0)
+    parser.add_argument(
+        "--max-train-steps",
+        type=int,
+        default=0,
+        help="每个 epoch 最多图片级 optimizer steps；0 表示完整训练集",
+    )
+    parser.add_argument(
+        "--max-val-batches",
+        type=int,
+        default=0,
+        help="验证最多图片级 batch；0 表示完整验证集",
+    )
+    parser.add_argument(
+        "--gen-eval-batches",
+        type=int,
+        default=1,
+        help="验证时最多生成多少个 Tag 微批次；0 表示跳过生成",
+    )
+    parser.add_argument("--max-new-tokens", type=int, default=128)
+    parser.add_argument("--small", action="store_true")
+    parser.add_argument("--small-n", type=int, default=10)
+    parser.add_argument("--no-save", action="store_true")
+    parser.add_argument("--no-swanlab", action="store_true")
+    parser.add_argument(
+        "--swanlab-project",
+        default=os.environ.get("SWANLAB_PROJECT", "two_pass_collaborative"),
+    )
+    parser.add_argument("--swanlab-name", default=None)
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if args.teacher_cache is None:
+        args.teacher_cache = f"/workspace/cache/sgin_teacher_fold{args.fold}.pt"
+    if args.epochs <= 0 or args.batch_size <= 0 or args.tag_micro_batch_size <= 0:
+        raise ValueError("--epochs、--batch-size 和 --tag-micro-batch-size 必须为正整数")
+    if min(args.num_prefix_tokens, args.d_sgin, args.d_f4) <= 0:
+        raise ValueError("模型维度参数必须为正整数")
+    if args.max_new_tokens <= 0:
+        raise ValueError("--max-new-tokens 必须为正整数")
+    if not 0.0 <= args.warmup_ratio < 1.0:
+        raise ValueError("--warmup-ratio 必须在 [0, 1) 内")
+    if any(
+        value < 0.0
+        for value in (
+            args.lambda_score,
+            args.lambda_total,
+            args.lambda_tag,
+            args.lambda_kd,
+            args.lambda_align,
+        )
+    ):
+        raise ValueError("所有 lambda 权重都不可为负数")
+
+    set_seed(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(
+        f"[Setup] architecture=grounded_two_pass_v2, device={device}, "
+        f"fold={args.fold}, seed={args.seed}, score_gradient_mode={args.score_gradient_mode}"
+    )
+    all_dataframe, image_targets = load_image_score_targets(args.all_csv)
+    tag_rows = load_tag_rows(args.per_defect_csv, image_targets)
+    valid_image_keys = set(tag_rows["image_key"].tolist())
+    train_keys, val_keys = select_fold_image_keys(
+        all_dataframe=all_dataframe,
+        valid_image_keys=valid_image_keys,
+        fold=args.fold,
+        seed=args.seed,
+        small=args.small,
+        small_n=args.small_n,
+    )
+    train_rows = tag_rows[tag_rows["image_key"].isin(train_keys)].reset_index(drop=True)
+    val_rows = tag_rows[tag_rows["image_key"].isin(val_keys)].reset_index(drop=True)
+    if train_rows.empty or val_rows.empty:
+        raise RuntimeError("训练或验证 Tag 行为空，请检查图片级切分与 CSV 键")
+    tag_pos_weights, tag_pos_records = calculate_tag_pos_weights(
+        train_rows=train_rows,
+        smoothing=args.tag_pos_weight_smoothing,
+        max_pos_weight=args.tag_pos_weight_max,
+    )
+    print(
+        f"[Split] train images={len(train_keys)}, tag rows={len(train_rows)}; "
+        f"val images={len(val_keys)}, tag rows={len(val_rows)}; "
+        f"tag weights={len(tag_pos_weights)}"
+    )
+
+    _export_teacher_cache_if_missing(args)
+    validate_teacher_provenance(
+        teacher_cache=args.teacher_cache,
+        fold=args.fold,
+        allow_unverified=args.allow_unverified_teacher_cache,
+    )
+    pass1_records = load_grounding_records(
+        path=args.pass1_cache,
+        normalize_key=normalize_image_key,
+        max_regions=1,
+    )
+    teacher_cache = load_teacher_cache(args.teacher_cache)
+    needed_keys = set(train_rows["image_key"]) | set(val_rows["image_key"])
+    ensure_dense_patch_cache_coverage(
+        image_keys=needed_keys,
+        pass1_records=pass1_records,
+        teacher_cache=teacher_cache,
+    )
+    pass1_text_lengths = [len(pass1_records[key].text) for key in sorted(needed_keys)]
+    print(
+        f"[Pass1] images={len(pass1_text_lengths)}, "
+        f"mean_text_chars={float(np.mean(pass1_text_lengths)):.1f}; "
+        "局部证据由 Tag 在完整 F4 7x7 Patch 网格中直接选择"
+    )
+
+    train_dataset = TwoPassImageDataset(train_rows, image_targets)
+    val_dataset = TwoPassImageDataset(val_rows, image_targets)
+    generator = torch.Generator().manual_seed(args.seed)
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+        pin_memory=device.type == "cuda",
+        worker_init_fn=seed_worker if args.num_workers > 0 else None,
+        generator=generator,
+        collate_fn=collate_two_pass_images,
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+        pin_memory=device.type == "cuda",
+        worker_init_fn=seed_worker if args.num_workers > 0 else None,
+        collate_fn=collate_two_pass_images,
+    )
+
+    model, processor = prepare_model(args, device)
+    trainable_parameters = [
+        parameter for parameter in model.parameters() if parameter.requires_grad
+    ]
+    if not trainable_parameters:
+        raise RuntimeError("没有可训练参数；请检查 LoRA 与 Grounded Two-Pass 配置")
+    optimizer = AdamW(
+        trainable_parameters,
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+    )
+    batches_per_epoch = min(
+        len(train_loader),
+        args.max_train_steps if args.max_train_steps > 0 else len(train_loader),
+    )
+    total_steps = max(1, args.epochs * batches_per_epoch)
+    warmup_steps = int(total_steps * args.warmup_ratio)
+    if args.scheduler_type == "constant":
+        if get_constant_schedule_with_warmup is None:
+            raise RuntimeError(
+                "当前 Transformers 不支持 get_constant_schedule_with_warmup；"
+                "请升级 Transformers 或传入 --scheduler-type linear"
+            )
+        scheduler = get_constant_schedule_with_warmup(optimizer, warmup_steps)
+    else:
+        scheduler = get_linear_schedule_with_warmup(
+            optimizer,
+            num_warmup_steps=warmup_steps,
+            num_training_steps=total_steps,
+        )
+    print(
+        f"[Schedule] type={args.scheduler_type}, image_steps={total_steps}, "
+        f"warmup_steps={warmup_steps}, trainable_params="
+        f"{sum(parameter.numel() for parameter in trainable_parameters):,}"
+    )
+
+    run_dir = os.path.join(
+        args.output_dir,
+        f"grounded_fold{args.fold}_{datetime_module.datetime.now().strftime('%Y%m%d_%H%M%S')}",
+    )
+    os.makedirs(run_dir, exist_ok=True)
+    with open(os.path.join(run_dir, "run_config.json"), "w", encoding="utf-8") as file:
+        json.dump(vars(args), file, ensure_ascii=False, indent=2)
+    with open(os.path.join(run_dir, "tag_pos_weights.json"), "w", encoding="utf-8") as file:
+        json.dump(tag_pos_records, file, ensure_ascii=False, indent=2)
+
+    _init_swanlab(args, run_dir)
+    best_rmse = math.inf
+    metrics_history: List[Dict[str, float]] = []
+    global_step = 0
+    try:
+        for epoch in range(1, args.epochs + 1):
+            train_losses, completed_steps = train_epoch(
+                model=model,
+                dataloader=train_loader,
+                pass1_records=pass1_records,
+                teacher_cache=teacher_cache,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                device=device,
+                epoch=epoch,
+                max_train_steps=args.max_train_steps,
+                tag_micro_batch_size=args.tag_micro_batch_size,
+                tag_pos_weights=tag_pos_weights,
+                score_gradient_mode=args.score_gradient_mode,
+                step_offset=global_step,
+                step_log_fn=(
+                    lambda metrics, step: _log_to_swanlab(
+                        metrics,
+                        step=step,
+                        prefix="train_step",
+                    )
+                ),
+            )
+            global_step += completed_steps
+            val_metrics, generations = evaluate_epoch(
+                model=model,
+                dataloader=val_loader,
+                pass1_records=pass1_records,
+                teacher_cache=teacher_cache,
+                device=device,
+                tag_micro_batch_size=args.tag_micro_batch_size,
+                max_val_batches=args.max_val_batches,
+                gen_eval_batches=args.gen_eval_batches,
+                max_new_tokens=args.max_new_tokens,
+            )
+            epoch_metrics = {
+                "epoch": float(epoch),
+                **train_losses,
+                **val_metrics,
+            }
+            metrics_history.append(epoch_metrics)
+            print(
+                f"[Epoch {epoch}] train_loss={train_losses['loss_total']:.4f}; "
+                f"Val_Image_Total_RMSE={val_metrics['Val_Image_Total_RMSE']:.4f}; "
+                f"Val_Tag_F1={val_metrics['Val_Tag_F1']:.4f}"
+            )
+            _log_to_swanlab(train_losses, step=epoch, prefix="train_epoch")
+            _log_to_swanlab(val_metrics, step=epoch, prefix="val")
+
+            with open(
+                os.path.join(run_dir, "epoch_metrics.json"),
+                "w",
+                encoding="utf-8",
+            ) as file:
+                json.dump(metrics_history, file, ensure_ascii=False, indent=2)
+            if generations:
+                generation_path = os.path.join(
+                    run_dir,
+                    f"val_generations_epoch{epoch}.jsonl",
+                )
+                with open(generation_path, "w", encoding="utf-8") as file:
+                    for record in generations:
+                        file.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+            current_rmse = val_metrics["Val_Image_Total_RMSE"]
+            if current_rmse < best_rmse:
+                best_rmse = current_rmse
+                if not args.no_save:
+                    checkpoint_dir = os.path.join(run_dir, "best")
+                    save_checkpoint(
+                        output_dir=checkpoint_dir,
+                        model=model,
+                        processor=processor,
+                        optimizer=optimizer,
+                        scheduler=scheduler,
+                        epoch=epoch,
+                        metrics=val_metrics,
+                        args=args,
+                    )
+                    print(f"[Checkpoint] 新 best 保存至 {checkpoint_dir}")
+    finally:
+        _finish_swanlab()
+        print(
+            f"[Done] best Val_Image_Total_RMSE={best_rmse:.4f}; "
+            f"run_dir={run_dir}"
+        )
+
+
+if __name__ == "__main__":
+    main()
