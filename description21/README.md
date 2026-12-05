@@ -1,15 +1,96 @@
-# 必须记住的
-只能改D:\2024study\two_point\code001\forcsv\description20文件夹里面的,其他的不能改
-,你得好好看
-D:\2024study\two_point\code001\forcsv\description20\README.md
+# 当前主线：关系证据与属性集合聚合（v3，2026-12-05）
 
-最好不要用终端命令,你完全可以直接读
-最好不要用终端命令,你完全可以直接读和编写
-如果实在用的话系统的默认 shell 是 cmd 而不是 powershell
+正式入口仍为 `train_two_pass.py`，调用 `train_two_pass_grounded.py`。
+本轮在图片级 Two-Pass 主线上引入 **Set Transformer 作者的完整实现**，
+没有把其编码器/解码器缩减为一次 attention pooling。
+源代码、固定 commit、SHA256 和 MIT 许可位于 `third_party/set_transformer/`。
+论文依据、方法边界、已发现的问题和实验设计见 [RESEARCH_NOTES.md](RESEARCH_NOTES.md)。
 
-我因为当前的代码没有环境,到时候我会拷贝到服务器里面,所以你不用考虑环境有没有问题
+```text
+冻结 SGIN：F4 49个空间Patch + 6个语义图节点 + 五属性先验
+                  ↓
+空间位置编码 → 两层官方 SAB 建模 Patch 关系
+                  ↓
+当前 Tag 的语言 Query → Patch / 图证据选择与门控融合
+                  ↓
+Soft Prompt + Pass 1 视觉摘要 + Tag 问题 → Qwen LoRA → 缺陷文字
+                  ↓（仅使用答案之前的上下文表征）
+同图全部 Tag → 官方 ISAB ×2 → PMA(6个槽) → SAB ×2
+                  ↓
+五属性分（含艺术感染力）+ 总分，每图只监督一次
+```
 
-行我知道了大学小的,你能给我说一下完成的框架吗?必须有创新点啊,你可以借鉴一下别人论文,,是不是融合无所谓了,为的是创新的故事性,以及指标的提升性
+艺术感染力使用完整证据集合评分，不新增对应缺陷 Tag。SGIN 内部五属性顺序为
+`artistic_infectivity, composition, details_and_texture, light, structure`。
+弱监督注意力只表示证据权重，不是人工框监督的精确定位。
+
+同步服务器时请复制完整 `description21/`，包括 `third_party/`。
+原来的视觉特征、Pass 1、SGIN 缓存格式没有改变；缓存字段齐全且 Fold 对应时可以复用。
+v3 的评分聚合结构与 v2 不同，需要重新训练，不能直接混用旧自定义头。
+
+## 服务器执行
+
+在服务器的项目代码目录执行（目录可由已有 `PROJECT_DIR` 指定）：
+
+```bash
+cd "$PROJECT_DIR"
+python -m unittest discover -s . -p test_research_pipeline.py -v
+python train_two_pass.py --check-data-only
+python train_two_pass.py --small --small-n 10 --max-train-steps 2 --max-val-batches 1 --gen-eval-batches 1 --tag-micro-batch-size 2 --verify-replay --no-save --no-swanlab
+```
+
+以上检查通过后运行正式训练：
+
+```bash
+python train_two_pass.py --batch-size 1 --tag-micro-batch-size 2
+```
+
+默认沿用项目已有服务器路径：
+
+| 资源 | 默认路径或参数 |
+|---|---|
+| Qwen | `/app/model_cache/pretrained/Qwen2.5-VL-7B-Instruct`，可用 `MODEL_DIR` 或 `--model-id` 覆盖 |
+| 单缺陷标注 | `/workspace/data/csv_data/005sketch_stage1_per_defect_train_002.csv`，可用 `CSV_PATH` 或 `--per-defect-csv` 覆盖 |
+| 图片级评分 | `/workspace/data/csv_data/all.csv`，可用 `ALL_CSV_PATH` 或 `--all-csv` 覆盖 |
+| Pass 1 摘要 | `/workspace/cache/pass1_grounding.json`，可用 `--pass1-cache` 覆盖 |
+| SGIN 特征 | `/workspace/cache/sgin_teacher_fold<fold>.pt`，可用 `--teacher-cache` 覆盖 |
+| 训练输出 | `/app/trained_models/two_pass_collaborative/`，可用 `--output-dir` 覆盖 |
+
+缓存缺失时训练入口会调用 `sgin_teacher.py`；非零 Fold 必须提供对应教师权重。
+现有 manifest 的 Fold 检查是来源一致性检查，不能证明旧教师实际用了哪个训练集。
+正式对比需核对教师的原始切分与当前 `split_manifest.json`，尤其是 seed、CSV 顺序和图片覆盖。
+
+每次训练保存运行参数、图片切分列表、CSV/缓存及主要源码的 SHA256。
+`best/`、`last/` 包含 LoRA、完整自定义头、processor 和优化器状态。
+可以使用相同架构参数恢复验证：
+
+```bash
+python train_two_pass.py --eval-checkpoint /你的实际运行目录/best --gen-eval-batches 10
+```
+
+`--eval-checkpoint` 只恢复评估，不是断点续训。更改过架构参数时，要在评估命令中传入相同值。
+
+## 消融开关
+
+| 实验 | 附加参数 |
+|---|---|
+| 原始单查询 Patch + attention Tag 聚合 | `--patch-context none --tag-aggregator attention` |
+| 只增加 Patch 关系建模 | `--patch-context set_transformer --tag-aggregator attention` |
+| 只增加完整 Set Transformer Tag 聚合 | `--patch-context none --tag-aggregator set_transformer` |
+| 完整 v3 | 默认 |
+| 切断图片级梯度的诊断对照 | `--score-gradient-mode detached` |
+
+这组消融在同一份修正后的训练协议下运行；与历史旧代码结果不能视为单变量对照。
+默认保留 `replay`，并使用相同序列、padding、随机状态重算评分梯度。
+本地测试已比较启用 dropout 时重放与完整计算图的参数更新。
+
+目前本地只验证了代码、实际 CSV、CPU 合成回归测试和小型随机 Qwen2.5-VL 接口。
+没有运行服务器上的 7B 权重和真实图像训练；准确率、生成质量和论文贡献均需要实验验证。
+
+以下内容是历次实验的历史记录。与本节或 `RESEARCH_NOTES.md` 冲突时，以当前实现为准；
+历史文献清单不等于本项目已复现这些论文。
+
+---
 
 # Sketch Stage1 — MIL + VLM 素描多维度缺陷评估
 

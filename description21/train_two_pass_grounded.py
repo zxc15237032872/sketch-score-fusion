@@ -16,31 +16,32 @@ from __future__ import annotations
 
 import argparse
 import datetime as datetime_module
+import hashlib
 import json
 import math
 import os
 import random
+import re
 import subprocess
 import sys
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+if TYPE_CHECKING:
+    from transformers import AutoProcessor
 
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn.functional as F
-from peft import LoraConfig, get_peft_model
 from sklearn.model_selection import StratifiedKFold
+from sklearn.metrics import average_precision_score, cohen_kappa_score, f1_score, roc_auc_score
 from torch import Tensor
 from torch.optim import AdamW
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
-from transformers import (
-    AutoProcessor,
-    Qwen2_5_VLForConditionalGeneration,
-    get_linear_schedule_with_warmup,
-)
+from transformers import get_linear_schedule_with_warmup
 
 try:
     from transformers import get_constant_schedule_with_warmup
@@ -106,6 +107,14 @@ def load_image_score_targets(
             f"实际列为 {list(dataframe.columns)}"
         )
     dataframe = dataframe.copy()
+    score_values = dataframe[["overall_score", *ATTRIBUTE_COLUMNS]].apply(pd.to_numeric, errors="raise")
+    if not np.isfinite(score_values.to_numpy()).all():
+        raise ValueError("all.csv contains non-finite scores")
+    if not score_values[list(ATTRIBUTE_COLUMNS)].apply(lambda c: c.between(1, 5)).all().all():
+        raise ValueError("Attribute scores must be in [1,5]")
+    if not score_values["overall_score"].between(60, 100).all():
+        raise ValueError("Total scores must be in [60,100]")
+    dataframe[score_values.columns] = score_values
     dataframe["image_key"] = dataframe["image_name"].map(normalize_image_key)
 
     targets: Dict[str, ImageScoreTarget] = {}
@@ -148,6 +157,14 @@ def load_tag_rows(
         )
     dataframe = dataframe.copy()
     dataframe["image_key"] = dataframe["图像名称"].map(normalize_image_key)
+    if dataframe[list(required)].isna().any().any():
+        raise ValueError("Tag CSV contains missing values")
+    if dataframe.duplicated(["image_key", "tag"]).any():
+        raise ValueError("Each image/tag pair must occur exactly once")
+    if not set(dataframe["dimension"]).issubset({"构图", "明暗", "质感", "结构"}):
+        raise ValueError("Only four description dimensions are supported; appeal has no defect tags")
+    if (dataframe.groupby("tag")["dimension"].nunique() > 1).any():
+        raise ValueError("One tag cannot belong to multiple description dimensions")
     unmatched = sorted(set(dataframe["image_key"]) - set(image_targets))
     if unmatched:
         raise KeyError(
@@ -206,9 +223,9 @@ def select_fold_image_keys(
 ) -> Tuple[set[str], set[str]]:
     """按图片级 overall_score // 5 做 5 折分层，严格隔离 train / val 图片。"""
     valid_key_set = set(valid_image_keys)
-    split_dataframe = all_dataframe[
-        all_dataframe["image_key"].isin(valid_key_set)
-    ].drop_duplicates("image_key")
+    # Match the SGIN protocol: split the complete all.csv first, then intersect
+    # with available tag images. Filtering before StratifiedKFold changes folds.
+    split_dataframe = all_dataframe.drop_duplicates("image_key")
     if len(split_dataframe) < 5:
         raise ValueError("可用于分层切分的图片数少于 5")
 
@@ -220,8 +237,10 @@ def select_fold_image_keys(
         raise ValueError(f"--fold 必须在 [0, {len(splits) - 1}]，实际为 {fold}")
     train_indices, val_indices = splits[fold]
     image_keys = split_dataframe["image_key"].tolist()
-    train_keys = {image_keys[index] for index in train_indices}
-    val_keys = {image_keys[index] for index in val_indices}
+    train_keys = {image_keys[index] for index in train_indices} & valid_key_set
+    val_keys = {image_keys[index] for index in val_indices} & valid_key_set
+    if not train_keys or not val_keys:
+        raise ValueError("No train/validation images remain after intersecting tag images")
 
     if small:
         if small_n < 5:
@@ -552,6 +571,7 @@ def calculate_validation_metrics(
     gt_totals: np.ndarray,
     tag_logits: np.ndarray,
     tag_targets: np.ndarray,
+    tag_names: Optional[Sequence[str]] = None,
 ) -> Dict[str, float]:
     """报告图片级评分指标和 Tag 行级二分类指标。"""
     if pred_scores.shape != gt_scores.shape or pred_scores.ndim != 2:
@@ -565,6 +585,12 @@ def calculate_validation_metrics(
                 prefix=f"Val_Image_Attr_{attribute_name}",
             )
         )
+        rounded = np.rint(pred_scores[:, index]).clip(1, 5)
+        prefix = f"Val_Image_Attr_{attribute_name}"
+        metrics[f"{prefix}_QWK"] = float(cohen_kappa_score(
+            gt_scores[:, index].round(), rounded, labels=[1, 2, 3, 4, 5], weights="quadratic",
+        ))
+        metrics[f"{prefix}_ACC"] = float((np.abs(pred_scores[:, index] - gt_scores[:, index]) <= .5).mean())
     metrics.update(
         _regression_metrics(pred_totals, gt_totals, prefix="Val_Image_Total")
     )
@@ -586,7 +612,39 @@ def calculate_validation_metrics(
     )
     metrics["Val_Images"] = float(len(pred_totals))
     metrics["Val_TagRows"] = float(len(tag_logits))
+    if tag_names is not None:
+        if len(tag_names) != len(tag_targets):
+            raise ValueError("tag_names and tag_targets must align")
+        names = np.asarray(tag_names)
+        per_tag = {"F1": [], "AP": [], "AUROC": []}
+        for name in sorted(set(tag_names)):
+            mask = names == name
+            y, p = tag_targets[mask], probabilities[mask]
+            values = {"F1": float(f1_score(y, p >= .5, zero_division=0)),
+                      "AP": float(average_precision_score(y, p)) if np.any(y == 1) else float("nan"),
+                      "AUROC": float(roc_auc_score(y, p)) if len(np.unique(y)) == 2 else float("nan")}
+            for metric, value in values.items():
+                metrics[f"Val_Tag/{name}/{metric}"] = value
+                if math.isfinite(value):
+                    per_tag[metric].append(value)
+            metrics[f"Val_Tag/{name}/support"] = float(mask.sum())
+        for metric, values in per_tag.items():
+            metrics[f"Val_Tag_Macro_{metric}"] = float(np.mean(values)) if values else float("nan")
     return metrics
+
+
+def character_rouge_l(prediction: str, reference: str) -> float:
+    """Chinese character LCS F1, with an explicit, reproducible tokenization."""
+    pred, ref = "".join(prediction.split()), "".join(reference.split())
+    if not pred or not ref:
+        return float(pred == ref)
+    previous = [0] * (len(ref) + 1)
+    for char in pred:
+        current = [0]
+        for j, other in enumerate(ref):
+            current.append(previous[j] + 1 if char == other else max(previous[j + 1], current[-1]))
+        previous = current
+    return 2.0 * previous[-1] / (len(pred) + len(ref))
 
 
 class QwenPass2TextBatchBuilder:
@@ -739,6 +797,8 @@ def prepare_model(
     device: torch.device,
 ) -> Tuple[GroundedTwoPassCollaborativeFramework, AutoProcessor]:
     """加载 Qwen、配置文本 LoRA，并组装空间 Grounded 主模型。"""
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
     processor = AutoProcessor.from_pretrained(args.model_id)
     processor.tokenizer.padding_side = "left"
     qwen_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
@@ -779,6 +839,11 @@ def prepare_model(
         lambda_tag=args.lambda_tag,
         lambda_kd=args.lambda_kd,
         lambda_align=args.lambda_align,
+        patch_context=args.patch_context,
+        tag_aggregator=args.tag_aggregator,
+        set_hidden_dim=args.set_hidden_dim,
+        set_num_heads=args.set_num_heads,
+        set_num_inds=args.set_num_inds,
         pass2_text_batch_builder=QwenPass2TextBatchBuilder(processor),
     ).to(device)
     frozen_visual_parameters = 0
@@ -818,6 +883,7 @@ def train_epoch(
     score_gradient_mode: str,
     step_offset: int,
     step_log_fn: Optional[Callable[[Dict[str, float], int], None]] = None,
+    verify_replay: bool = False,
 ) -> Tuple[Dict[str, float], int]:
     """
     训练一个 epoch。
@@ -896,6 +962,8 @@ def train_epoch(
                     raise RuntimeError("Tag 微批次没有返回语言/分类损失")
                 micro_weight = (stop - start) / total_tags
                 weighted_tag_loss = output.loss * micro_weight
+            if not torch.isfinite(weighted_tag_loss):
+                raise FloatingPointError(f"Non-finite tag loss: {output.loss_components}")
             weighted_tag_loss.backward()
             tag_features.append(output.tag_feature.detach())
             tag_loss_value += float(weighted_tag_loss.detach().float().item())
@@ -905,7 +973,6 @@ def train_epoch(
                 micro_weight,
             )
 
-        post_tag_rng_state = capture_rng_state(device)
         feature_bank = torch.cat(tag_features, dim=0).detach().requires_grad_(True)
         # [T, D_vl]，只在图片级 loss 图中保留轻量 Tag 表征。
         with torch.autocast(
@@ -921,7 +988,10 @@ def train_epoch(
                 gt_total_scores=gt_total_scores.to(device=device),
                 teacher_scores=evidence["sgin_scores"],  # type: ignore[arg-type]
             )
+        if not torch.isfinite(image_loss):
+            raise FloatingPointError(f"Non-finite image loss: {image_components}")
         image_loss.backward()
+        post_image_rng_state = capture_rng_state(device)
         feature_gradients = feature_bank.grad
         if feature_gradients is None:
             raise RuntimeError("图片级评分损失没有产生 Tag feature 梯度")
@@ -929,8 +999,9 @@ def train_epoch(
         if score_gradient_mode == "replay":
             for replay_slice in replay_slices:
                 restore_rng_state(replay_slice.rng_state, device)
-                # replay 只需要 tag_feature：train=False 时序列不含答案 token，
-                # 池化位置与训练一致，省掉 lm_head 投影与语言 CE 的前向开销。
+                # Exact replay requires identical padding, sequence length and
+                # dropout consumption. Keep the training sequence and labels;
+                # only the feature VJP is backpropagated on this second pass.
                 prepared = prepare_tag_microbatch(
                     plan=plan,
                     evidence=evidence,
@@ -938,7 +1009,7 @@ def train_epoch(
                     stop=replay_slice.stop,
                     device=device,
                     tag_pos_weights=tag_pos_weights,
-                    train=False,
+                    train=True,
                 )
                 with torch.autocast(
                     device_type=device.type,
@@ -948,8 +1019,14 @@ def train_epoch(
                     replay_output = forward_grounded_two_pass(
                         model,
                         prepared,
-                        train=False,
+                        train=True,
                     )
+                    if verify_replay and not torch.allclose(
+                        replay_output.tag_feature.detach().float(),
+                        feature_bank[replay_slice.start:replay_slice.stop].detach().float(),
+                        atol=1e-5, rtol=1e-4,
+                    ):
+                        raise RuntimeError("Replay features differ; cannot propagate an exact score gradient")
                     feature_gradient = feature_gradients[
                         replay_slice.start : replay_slice.stop
                     ].to(dtype=replay_output.tag_feature.dtype)
@@ -957,11 +1034,12 @@ def train_epoch(
                         replay_output.tag_feature * feature_gradient
                     )
                 replay_objective.backward()
-            restore_rng_state(post_tag_rng_state, device)
+            restore_rng_state(post_image_rng_state, device)
 
         torch.nn.utils.clip_grad_norm_(
             [parameter for parameter in model.parameters() if parameter.requires_grad],
             max_norm=1.0,
+            error_if_nonfinite=True,
         )
         optimizer.step()
         scheduler.step()
@@ -1018,10 +1096,12 @@ def evaluate_epoch(
     """评估图片级评分和 Tag 级诊断；生成仅覆盖有限个 Tag 微批次。"""
     if tag_micro_batch_size <= 0:
         raise ValueError("tag_micro_batch_size 必须为正整数")
+    was_training = model.training
     model.eval()
     pred_scores, gt_scores = [], []
     pred_totals, gt_totals = [], []
     tag_logits, tag_targets = [], []
+    all_tag_names: List[str] = []
     generations: List[Dict[str, str]] = []
     generated_microbatches = 0
     autocast_enabled = device.type == "cuda"
@@ -1099,6 +1179,7 @@ def evaluate_epoch(
                         )
 
         all_tag_features = torch.cat(tag_features, dim=0)  # [T, D_vl]
+        all_tag_names.extend(str(tag) for tag in tags)
         # 聚合头与评分头是 fp32，而 autocast 内的 tag_feature 是 bf16，必须同上下文聚合
         with torch.autocast(
             device_type=device.type,
@@ -1127,8 +1208,21 @@ def evaluate_epoch(
         gt_totals=np.concatenate(gt_totals, axis=0),
         tag_logits=np.concatenate(tag_logits, axis=0),
         tag_targets=np.concatenate(tag_targets, axis=0),
+        tag_names=all_tag_names,
     )
-    model.train()
+    references = {(str(sample["image_key"]), str(row["tag"])): str(row["target_text"])
+                  for sample in getattr(dataloader.dataset, "samples", [])
+                  for row in sample["tag_rows"]}
+    text_scores = []
+    for record in generations:
+        reference = references.get((record["image_key"], record["tag"]))
+        if reference is not None:
+            record["reference_text"] = reference
+            text_scores.append(character_rouge_l(record["generated_text"], reference))
+    if text_scores:
+        metrics["Val_Text_Char_ROUGE_L_F1"] = float(np.mean(text_scores))
+        metrics["Val_Text_Samples"] = float(len(text_scores))
+    model.train(was_training)
     return metrics, generations
 
 
@@ -1153,7 +1247,7 @@ def save_checkpoint(
     }
     torch.save(
         {
-            "architecture": "grounded_two_pass_v2",
+            "architecture": model.architecture,
             "custom_state": custom_state,
             "epoch": epoch,
             "metrics": dict(metrics),
@@ -1169,6 +1263,29 @@ def save_checkpoint(
         },
         os.path.join(output_dir, "trainer_state.pt"),
     )
+
+
+def load_checkpoint_for_evaluation(model, checkpoint_dir: str, args) -> None:
+    """Restore both adapter and custom heads; refuse incompatible architectures."""
+    from peft.utils import load_peft_weights, set_peft_model_state_dict
+
+    path = os.path.join(checkpoint_dir, "grounded_two_pass_heads.pt")
+    saved = torch.load(path, map_location="cpu", weights_only=False)
+    if saved.get("architecture") != model.architecture:
+        raise ValueError(f"Checkpoint architecture {saved.get('architecture')} != {model.architecture}")
+    shape_options = ("fold", "lora_rank", "d_sgin", "d_f4", "mil_attention_dim",
+                     "adapter_hidden_dim", "num_prefix_tokens", "patch_context",
+                     "tag_aggregator", "set_hidden_dim", "set_num_heads", "set_num_inds")
+    for key in shape_options:
+        if saved.get("args", {}).get(key) != getattr(args, key):
+            raise ValueError(f"Evaluation option --{key.replace('_', '-')} differs from checkpoint")
+    state = saved["custom_state"]
+    expected = {k for k in model.state_dict() if not k.startswith("vlm_model.")}
+    if set(state) != expected:
+        raise ValueError("Checkpoint is missing custom heads or contains unexpected modules")
+    model.load_state_dict(state, strict=False)  # Base VLM is restored separately.
+    adapter_state = load_peft_weights(checkpoint_dir, device="cpu")
+    set_peft_model_state_dict(model.vlm_model, adapter_state)
 
 
 _swanlab_logger = None
@@ -1238,11 +1355,13 @@ def validate_teacher_provenance(
     if not isinstance(manifest, Mapping):
         raise ValueError(f"教师 manifest 格式无效: {manifest_path}")
     checkpoint = str(manifest.get("checkpoint", ""))
-    expected_fold = f"fold{fold}".lower()
-    if expected_fold not in checkpoint.lower():
+    # Legacy checkpoint names concatenate Fold0 and a YYYYMMDD timestamp.
+    # Do not accept Fold10 simply because it contains the substring Fold1.
+    matches = re.findall(r"fold(\d+?)(?=(?:20\d{6})|[^0-9]|$)", checkpoint, flags=re.IGNORECASE)
+    if len(matches) != 1 or int(matches[0]) != fold:
         raise ValueError(
             f"教师缓存可能与训练 Fold 不一致：训练 fold={fold}，"
-            f"但 manifest checkpoint={checkpoint!r} 未包含 {expected_fold}。"
+            f"但 manifest checkpoint={checkpoint!r} 无法唯一匹配该 Fold。"
             "请使用同一 Fold 的 SGIN checkpoint 重新导出缓存，不能仅通过重命名 cache 绕过检查。"
         )
 
@@ -1251,6 +1370,8 @@ def ensure_dense_patch_cache_coverage(
     image_keys: Iterable[str],
     pass1_records: Mapping[str, GroundingRecord],
     teacher_cache: Mapping[str, Mapping[str, Tensor]],
+    d_f4: int = 2048,
+    d_sgin: int = 512,
 ) -> None:
     """在模型加载前检查 Pass 1 文本、完整 F4、图节点和教师 logits 的覆盖。"""
     keys = sorted(set(image_keys))
@@ -1275,6 +1396,16 @@ def ensure_dense_patch_cache_coverage(
             f"SGIN 缓存有 {len(invalid_teacher)} 张图缺少 F4/graph_nodes/attr_logits，"
             f"前几个: {invalid_teacher[:5]}；请重新运行 sgin_teacher.py"
         )
+    expected_shapes = {"F4": (d_f4, 7, 7), "graph_nodes": (6, d_sgin), "attr_logits": (5, 4)}
+    for key in keys:
+        if not pass1_records[key].text.strip():
+            raise ValueError(f"Pass 1 summary is empty for {key}")
+        for field, shape in expected_shapes.items():
+            value = teacher_cache[key][field]
+            if not torch.is_tensor(value) or tuple(value.shape) != shape:
+                raise ValueError(f"Teacher cache {key}/{field} must have shape {shape}")
+            if not torch.isfinite(value).all():
+                raise ValueError(f"Teacher cache {key}/{field} contains non-finite values")
 
 
 def _export_teacher_cache_if_missing(args: argparse.Namespace) -> None:
@@ -1291,6 +1422,10 @@ def _export_teacher_cache_if_missing(args: argparse.Namespace) -> None:
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "sgin_teacher.py"),
         "--out",
         args.teacher_cache,
+        "--csv",
+        args.all_csv,
+        "--img-dir",
+        args.img_dir,
     ]
     if args.teacher_checkpoint:
         command.extend(["--checkpoint", args.teacher_checkpoint])
@@ -1302,12 +1437,14 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="训练空间 Grounded Two-Pass Small-Teaches-Large 模型"
     )
-    parser.add_argument("--model-id", default=DEFAULT_MODEL_ID)
+    parser.add_argument("--model-id", default=os.environ.get("MODEL_DIR", DEFAULT_MODEL_ID))
     parser.add_argument(
         "--per-defect-csv",
-        default="/workspace/data/csv_data/005sketch_stage1_per_defect_train_002.csv",
+        default=os.environ.get("CSV_PATH", "/workspace/data/csv_data/005sketch_stage1_per_defect_train_002.csv"),
     )
-    parser.add_argument("--all-csv", default="/workspace/data/csv_data/all.csv")
+    parser.add_argument("--all-csv", default=os.environ.get("ALL_CSV_PATH", "/workspace/data/csv_data/all.csv"))
+    parser.add_argument("--img-dir", default=os.environ.get("IMAGE_DIR", "/workspace/data/unpack_5be0a/alter_sketch1"),
+                        help="Only used when a missing SGIN cache must be exported")
     parser.add_argument(
         "--pass1-cache",
         default="/workspace/cache/pass1_grounding.json",
@@ -1368,6 +1505,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mil-attention-dim", type=int, default=256)
     parser.add_argument("--adapter-hidden-dim", type=int, default=1024)
     parser.add_argument("--num-prefix-tokens", type=int, default=8)
+    parser.add_argument("--patch-context", choices=("set_transformer", "none"), default="set_transformer")
+    parser.add_argument("--tag-aggregator", choices=("set_transformer", "attention"), default="set_transformer")
+    parser.add_argument("--set-hidden-dim", type=int, default=256)
+    parser.add_argument("--set-num-heads", type=int, default=4)
+    parser.add_argument("--set-num-inds", type=int, default=16)
+    parser.add_argument("--verify-replay", action="store_true", help="Compare replay features with the first pass")
+    parser.add_argument("--check-data-only", action="store_true", help="Validate CSV and folds without loading caches or weights")
+    parser.add_argument("--eval-checkpoint", default=None, help="Restore a complete v3 checkpoint and evaluate without training")
     parser.add_argument("--lambda-score", type=float, default=1.5)
     parser.add_argument("--lambda-total", type=float, default=0.5)
     parser.add_argument("--lambda-tag", type=float, default=0.3)
@@ -1433,7 +1578,7 @@ def main() -> None:
     set_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(
-        f"[Setup] architecture=grounded_two_pass_v2, device={device}, "
+        f"[Setup] architecture=grounded_two_pass_v3, device={device}, "
         f"fold={args.fold}, seed={args.seed}, score_gradient_mode={args.score_gradient_mode}"
     )
     all_dataframe, image_targets = load_image_score_targets(args.all_csv)
@@ -1461,6 +1606,9 @@ def main() -> None:
         f"val images={len(val_keys)}, tag rows={len(val_rows)}; "
         f"tag weights={len(tag_pos_weights)}"
     )
+    if args.check_data_only:
+        print("DATA CHECK PASSED (CSV/folds only; model and caches were not checked)")
+        return
 
     _export_teacher_cache_if_missing(args)
     validate_teacher_provenance(
@@ -1479,6 +1627,8 @@ def main() -> None:
         image_keys=needed_keys,
         pass1_records=pass1_records,
         teacher_cache=teacher_cache,
+        d_f4=args.d_f4,
+        d_sgin=args.d_sgin,
     )
     pass1_text_lengths = [len(pass1_records[key].text) for key in sorted(needed_keys)]
     print(
@@ -1511,6 +1661,22 @@ def main() -> None:
     )
 
     model, processor = prepare_model(args, device)
+    if args.eval_checkpoint:
+        load_checkpoint_for_evaluation(model, args.eval_checkpoint, args)
+        metrics, generations = evaluate_epoch(
+            model, val_loader, pass1_records, teacher_cache, device,
+            args.tag_micro_batch_size, args.max_val_batches,
+            args.gen_eval_batches, args.max_new_tokens,
+        )
+        evaluation_dir = os.path.join(
+            args.output_dir, f"eval_fold{args.fold}_{datetime_module.datetime.now():%Y%m%d_%H%M%S}",
+        )
+        os.makedirs(evaluation_dir, exist_ok=True)
+        with open(os.path.join(evaluation_dir, "evaluation.json"), "w", encoding="utf-8") as handle:
+            json.dump({"checkpoint": args.eval_checkpoint, "metrics": metrics,
+                       "generations": generations, "args": vars(args)}, handle, ensure_ascii=False, indent=2)
+        print(f"[Evaluation] RMSE={metrics['Val_Image_Total_RMSE']:.4f}; {evaluation_dir}")
+        return
     trainable_parameters = [
         parameter for parameter in model.parameters() if parameter.requires_grad
     ]
@@ -1553,6 +1719,24 @@ def main() -> None:
     os.makedirs(run_dir, exist_ok=True)
     with open(os.path.join(run_dir, "run_config.json"), "w", encoding="utf-8") as file:
         json.dump(vars(args), file, ensure_ascii=False, indent=2)
+    def sha256_file(path: str) -> str:
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest()
+    with open(os.path.join(run_dir, "split_manifest.json"), "w", encoding="utf-8") as file:
+        json.dump({"seed": args.seed, "fold": args.fold, "folds": 5,
+                   "all_csv_sha256": sha256_file(args.all_csv),
+                   "tag_csv_sha256": sha256_file(args.per_defect_csv),
+                   "teacher_cache_sha256": sha256_file(args.teacher_cache),
+                   "pass1_cache_sha256": sha256_file(args.pass1_cache),
+                   "source_sha256": {name: sha256_file(os.path.join(os.path.dirname(__file__), name))
+                                     for name in ("grounded_two_pass_framework.py", "research_modules.py",
+                                                  "train_two_pass_grounded.py", "third_party/set_transformer/modules.py",
+                                                  "third_party/set_transformer/models.py")},
+                   "train_images": sorted(train_keys), "val_images": sorted(val_keys)},
+                  file, ensure_ascii=False, indent=2)
     with open(os.path.join(run_dir, "tag_pos_weights.json"), "w", encoding="utf-8") as file:
         json.dump(tag_pos_records, file, ensure_ascii=False, indent=2)
 
@@ -1576,6 +1760,7 @@ def main() -> None:
                 tag_pos_weights=tag_pos_weights,
                 score_gradient_mode=args.score_gradient_mode,
                 step_offset=global_step,
+                verify_replay=args.verify_replay,
                 step_log_fn=(
                     lambda metrics, step: _log_to_swanlab(
                         metrics,
@@ -1626,6 +1811,9 @@ def main() -> None:
                         file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
             current_rmse = val_metrics["Val_Image_Total_RMSE"]
+            if not args.no_save:
+                save_checkpoint(os.path.join(run_dir, "last"), model, processor,
+                                optimizer, scheduler, epoch, val_metrics, args)
             if current_rmse < best_rmse:
                 best_rmse = current_rmse
                 if not args.no_save:

@@ -1,0 +1,2 @@
+# Preserve the source hashes recorded in the upstream manifest on every platform.
+third_party/set_transformer/** text eol=lf

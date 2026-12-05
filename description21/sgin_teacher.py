@@ -50,7 +50,7 @@ def normalize_image_key(name):
     description2 的 图像名称 列直接来自 augmented.csv, 有时带扩展名。
     统一成不带扩展名的 basename, 这样查表两边都能命中。
     """
-    base = os.path.basename(str(name))
+    base = os.path.basename(str(name).replace('\\', '/'))
     stem, ext = os.path.splitext(base)
     return stem if ext.lower() in ('.jpg', '.jpeg', '.png', '.bmp', '.webp', '.tif', '.tiff') else base
 
@@ -210,7 +210,13 @@ def export(sgin_root, checkpoint_path, csv_path, img_dir, out_path,
 def load_teacher_cache(path, dtype=torch.float16):
     """训练脚本用这个而不是 torch.load 裸调, 保证键的规范化规则只有一处在定义。"""
     raw = torch.load(path, map_location='cpu', weights_only=False)
-    return {normalize_image_key(k): v for k, v in raw.items()}
+    normalized = {}
+    for key, value in raw.items():
+        image_key = normalize_image_key(key)
+        if image_key in normalized:
+            raise ValueError(f"Teacher cache contains colliding image keys: {image_key}")
+        normalized[image_key] = value
+    return normalized
 
 
 def gather_teacher_batch(cache, image_names, device=None, dtype=torch.float32):

@@ -18,6 +18,13 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+try:
+    from .research_modules import SetTransformerTagAggregator
+    from .third_party.set_transformer import SAB
+except ImportError:
+    from research_modules import SetTransformerTagAggregator
+    from third_party.set_transformer import SAB
+
 
 TextBatch = Union[str, Sequence[str]]
 Pass1TextGenerator = Callable[[Tensor], TextBatch]
@@ -481,11 +488,13 @@ class JointAttributeTextConsistencyLoss(nn.Module):
             teacher_scores - teacher_scores.mean(dim=-1, keepdim=True),
             dim=-1,
         )
-        profile_align = 1.0 - F.cosine_similarity(
+        profile_losses = 1.0 - F.cosine_similarity(
             student_profile,
             teacher_profile,
             dim=-1,
-        ).mean()
+        )
+        valid_profiles = (teacher_scores.std(dim=-1) > 1e-6).to(profile_losses.dtype)
+        profile_align = (profile_losses * valid_profiles).sum() / valid_profiles.sum().clamp_min(1)
         total_loss = (
             self.lambda_score * score_mse
             + self.lambda_total * total_huber
@@ -544,6 +553,11 @@ class GroundedTwoPassCollaborativeFramework(nn.Module):
         lambda_tag: float = 0.3,
         lambda_kd: float = 0.2,
         lambda_align: float = 0.1,
+        patch_context: str = "set_transformer",
+        tag_aggregator: str = "set_transformer",
+        set_hidden_dim: int = 256,
+        set_num_heads: int = 4,
+        set_num_inds: int = 16,
         pass1_text_generator: Optional[Pass1TextGenerator] = None,
         pass1_input_builder: Optional[Pass1InputBuilder] = None,
         pass2_text_batch_builder: Optional[Pass2TextBatchBuilder] = None,
@@ -567,6 +581,14 @@ class GroundedTwoPassCollaborativeFramework(nn.Module):
         self.pass1_input_builder = pass1_input_builder
         self.pass2_text_batch_builder = pass2_text_batch_builder
         self.text_decoder = text_decoder
+        if patch_context not in {"set_transformer", "none"}:
+            raise ValueError("patch_context must be set_transformer or none")
+        if tag_aggregator not in {"set_transformer", "attention"}:
+            raise ValueError("tag_aggregator must be set_transformer or attention")
+        if set_num_heads <= 0 or (patch_context == "set_transformer" and d_sgin % set_num_heads):
+            raise ValueError("d_sgin must be divisible by set_num_heads")
+        self.architecture = "grounded_two_pass_v3"
+        self.tag_aggregator_mode = tag_aggregator
 
         self.patch_projector = nn.Sequential(
             nn.LayerNorm(d_f4),
@@ -578,6 +600,11 @@ class GroundedTwoPassCollaborativeFramework(nn.Module):
             torch.empty(1, 49, d_sgin)
         )
         nn.init.normal_(self.patch_position_embeddings, mean=0.0, std=0.02)
+        self.patch_context = (
+            nn.Sequential(SAB(d_sgin, d_sgin, set_num_heads, ln=True),
+                          SAB(d_sgin, d_sgin, set_num_heads, ln=True))
+            if patch_context == "set_transformer" else nn.Identity()
+        )
         self.evidence_router = DensePatchGraphEvidenceRouter(
             d_sgin=d_sgin,
             d_vl=d_vl,
@@ -590,7 +617,10 @@ class GroundedTwoPassCollaborativeFramework(nn.Module):
             num_attributes=num_attributes,
             hidden_dim=adapter_hidden_dim,
         )
-        self.tag_set_aggregator = TagSetAggregator(d_vl=d_vl)
+        self.tag_set_aggregator = (
+            SetTransformerTagAggregator(d_vl, set_hidden_dim, set_num_heads, set_num_inds)
+            if tag_aggregator == "set_transformer" else TagSetAggregator(d_vl=d_vl)
+        )
         self.score_head = nn.Sequential(nn.LayerNorm(d_vl), nn.Linear(d_vl, 5))
         self.total_score_head = nn.Sequential(nn.LayerNorm(d_vl), nn.Linear(d_vl, 1))
         self.tag_defect_head = nn.Sequential(nn.LayerNorm(d_sgin), nn.Linear(d_sgin, 1))
@@ -839,6 +869,7 @@ class GroundedTwoPassCollaborativeFramework(nn.Module):
         patch_features = patch_features + self.patch_position_embeddings.to(
             dtype=patch_features.dtype
         )  # 注入 7×7 的可学习空间位置先验
+        patch_features = self.patch_context(patch_features)
         evidence = self.evidence_router(
             graph_nodes=graph_nodes,
             patch_features=patch_features,
@@ -899,6 +930,8 @@ class GroundedTwoPassCollaborativeFramework(nn.Module):
         generated_ids: Optional[Tensor] = None
         generated_text: Optional[List[str]] = None
         if generate_text:
+            if target_batch is not None:
+                raise ValueError("Text generation requires target_text=None to exclude reference answers")
             generate_kwargs = dict(generation_kwargs or {})
             forbidden = {"input_ids", "inputs_embeds", "attention_mask", "labels"}
             overlap = forbidden & set(generate_kwargs)
@@ -911,7 +944,8 @@ class GroundedTwoPassCollaborativeFramework(nn.Module):
                 max_new_tokens=max_new_tokens,
                 **generate_kwargs,
             )
-            if generated_ids.shape[1] > full_input_ids.shape[1]:
+            if (generated_ids.shape[1] >= full_input_ids.shape[1]
+                    and torch.equal(generated_ids[:, :full_input_ids.shape[1]], full_input_ids)):
                 generated_ids = generated_ids[:, full_input_ids.shape[1] :]
             generated_text = self._decode_ids(generated_ids)
 
@@ -947,15 +981,24 @@ class GroundedTwoPassCollaborativeFramework(nn.Module):
 
     def predict_image_scores(self, image_features: Tensor) -> Tuple[Tensor, Tensor]:
         """从图片级聚合表征预测五属性分和总分。"""
-        _validate_rank("image_features", image_features, 2)
-        if image_features.shape[1] != self.d_vl:
+        if image_features.ndim not in (2, 3):
+            raise ValueError("image_features must be [B,D] or [B,6,D]")
+        if image_features.shape[-1] != self.d_vl:
             raise ValueError("image_features 最后一维必须等于 d_vl")
+        if image_features.ndim == 3:
+            if image_features.shape[1] != 6:
+                raise ValueError("Expected five attribute slots followed by one total slot")
+            attr_logits = self.score_head(image_features[:, :5]).diagonal(dim1=1, dim2=2)
+            total_logits = self.total_score_head(image_features[:, 5]).squeeze(-1)
+        else:
+            attr_logits = self.score_head(image_features)
+            total_logits = self.total_score_head(image_features).squeeze(-1)
         pred_scores = 1.0 + 4.0 * torch.sigmoid(
-            self.score_head(image_features)
+            attr_logits
         )  # [B, D_vl] -> [B, 5]
         pred_total = 60.0 + 40.0 * torch.sigmoid(
-            self.total_score_head(image_features)
-        ).squeeze(-1)  # [B, D_vl] -> [B]
+            total_logits
+        )  # [B]
         return pred_scores, pred_total
 
     def compute_image_score_loss(

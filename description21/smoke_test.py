@@ -1,769 +1,1051 @@
 """
-Stage1 冒烟测试: 5 分钟内判断"这次能不能跑通", 不用等几小时。
+smoke_test.py — SGIN + Qwen2.5-VL 双模型融合架构冒烟测试。
 
-它按 train_stage1.py 的真实顺序走一遍小样本, 每一步都打印耗时, 任何一步抛异常
-就说明正式训练会在同一个位置崩 —— 崩在这里只要几分钟, 崩在正式训练里要几小时。
+与 skills/smoke-test/SKILL.md 的 13 项检查一一对应：
 
-覆盖的路径:
-    1. import + 环境 (torch/CUDA/transformers 版本)
-    2. 数据文件 + 图片可读性 + CSV 列 (三列 scores 布局)
-    3. 按图片名划分 train/val (与正式训练同一套代码)
-    4. 前 N 个训练 step: 语言条件化单尺度 MIL forward/backward + optimizer.step
-    5. evaluate_epoch 的聚合路径: 跨 batch torch.cat(mil_heatmaps)  ← 上次崩在这
-    6. generate 路径: 生成 + 评分位置定位
-    7. _dump_epoch_predictions: 索引映射 + CSV/JSONL 落盘
+    1  Dataset collate 返回值（15 个字段契约 + 形状）
+    2  Vision cache 完整性（图片名 / embedding 行数 / grid_thw）
+    3  <|image_pad|> 展开（占位符数 == merger patch 数）
+    4  MIL 单尺度兼容（text query、conv/tag_key 形状、合成 forward）
+    5  Language query 梯度（3584→256 投影层被更新）
+    6  Tag 条件化热图（[B,1,16,16]、非塌缩熵）
+    7  MIL logits 形状（pool_logit 输出 [B]）
+    8  训练反向传播（loss.backward 不报错、五通道 + LoRA + SGIN 梯度）
+    9  Val 跨 batch 聚合（指标有限、行数正确）
+    10 生成评分位置（label 边界 + 生成闭环）
+    11 预测明细落盘（JSONL UTF-8 往返）
+    12  Custom heads 可序列化（五模块 + mil_pos_weight）
+    13  无泄露（打乱答案区 token 后评分/描述 embedding 不变）
 
-用法 (在服务器 /root/description/ 下):
-    python smoke_test.py --vision-cache /workspace/cache/vision_features.pt
-    python smoke_test.py --steps 5 --gen-batches 2 --vision-cache /workspace/cache/vision_features.pt
-    python smoke_test.py --skip-gen                # 只验证训练+评估, 最快
+用法（远程服务器）：
+    python smoke_test.py --vision-cache "$CACHE_PATH" \
+        --steps 3 --eval-batches 4 --gen-batches 1
+    python smoke_test.py --steps 1 --eval-batches 1 --skip-gen    # 无 cache 快验
 
-不写任何正式输出: 日志落在 /app/trained_models/smoke_test/, 不碰 checkpoint/log 正式目录。
+通过：打印 "SMOKE TEST PASSED"；任一 FAIL：打印 "SMOKE TEST FAILED" 并退出码 1。
+不写正式 checkpoint；中间产物全部落在临时目录（--keep-temp 可保留）。
 """
+
+from __future__ import annotations
 
 import argparse
 import json
 import os
+import shutil
 import sys
+import tempfile
 import time
 import traceback
-from functools import partial
-
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import numpy as np
 import torch
-from PIL import Image
-from torch.optim import AdamW
 from torch.utils.data import DataLoader, Subset
-from sgin_teacher import load_teacher_cache, gather_teacher_batch
-from sklearn.model_selection import train_test_split
-from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
-from peft import LoraConfig, get_peft_model
-import swanlab
-if not hasattr(swanlab, "Text"):
-    swanlab.Text = lambda text, caption=None: str(text)
-if not hasattr(swanlab, "Table"):
-    def _fallback_table(columns, data):
-        return {columns[i]: [row[i] for row in data] for i in range(len(columns))}
-    swanlab.Table = _fallback_table
+
+import train_fusion as T
+from fusion_framework import (
+    DATASET_ATTR_ORDER,
+    DEFAULT_IM_START_TOKEN_ID,
+    DEFAULT_IMAGE_PAD_TOKEN_ID,
+    SketchFusionFramework,
+)
+from sketch_fusion_dataset import SketchFusionDataset
 
 
-# ---------- 打印辅助 ----------
-
-_T0 = time.time()
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-def step(msg):
-    print(f"\n{'=' * 78}")
-    print(f"[{time.time() - _T0:7.1f}s] {msg}")
-    print('=' * 78)
+# ---------------------------------------------------------------------------
+# CLI：字段与 SKILL.md 保持一致，内部翻译成 train_fusion.parse_args
+# ---------------------------------------------------------------------------
 
+def parse_smoke_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="融合架构冒烟测试（13 项）")
+    parser.add_argument("--vision-cache", default=os.environ.get("CACHE_PATH"),
+                        help="预提取 vision cache；默认读 CACHE_PATH")
+    parser.add_argument("--no-cache", action="store_true",
+                        help="忽略 vision cache，走在线视觉编码路径")
+    parser.add_argument("--csv", default=os.environ.get(
+        "CSV_PATH", "005sketch_stage1_per_defect_train_002.csv"
+    ))
+    parser.add_argument("--all-csv", default=None,
+                        help="不传时沿用 train_fusion 的默认查找逻辑")
+    parser.add_argument("--img-dir", default=os.environ.get("IMAGE_DIR"))
+    parser.add_argument("--model-dir", default=os.environ.get("MODEL_DIR"))
+    parser.add_argument("--sgin-root", default=T.DEFAULT_SGIN_ROOT)
+    parser.add_argument("--ssl-backbone", default=T.DEFAULT_SSL_BACKBONE)
+    parser.add_argument("--steps", type=int, default=3,
+                        help="训练 step 数（真实 train_one_epoch 链路）")
+    parser.add_argument("--eval-batches", type=int, default=4)
+    parser.add_argument("--gen-batches", type=int, default=1)
+    parser.add_argument("--skip-gen", action="store_true",
+                        help="跳过生成评估（检查 10 的生成部分记 SKIP）")
+    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--fold", type=int, default=0)
+    parser.add_argument("--folds", type=int, default=5)
+    parser.add_argument("--lora-rank", type=int, default=64)
+    parser.add_argument("--merge-size", type=int, default=2)
+    parser.add_argument("--lang-source", choices=("tag", "tag_dim", "prompt"),
+                        default="tag")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--max-new-tokens", type=int, default=32)
+    parser.add_argument("--keep-temp", action="store_true",
+                        help="保留临时目录（默认结束后删除）")
+    args = parser.parse_args(argv)
 
-def ok(msg):
-    print(f"  [OK] {msg}")
+    if not args.img_dir:
+        parser.error("必须提供 --img-dir（或设置 IMAGE_DIR）")
+    if not args.model_dir:
+        parser.error("必须提供 --model-dir（或设置 MODEL_DIR）")
+    if args.steps < 1:
+        parser.error("--steps 必须 >= 1")
+    if args.eval_batches < 1:
+        parser.error("--eval-batches 必须 >= 1")
+    if args.gen_batches < 0:
+        parser.error("--gen-batches 必须 >= 0")
+    if args.batch_size < 1:
+        parser.error("--batch-size 必须 >= 1")
+    if args.folds < 2:
+        parser.error("--folds 必须 >= 2")
+    if not (0 <= args.fold < args.folds):
+        parser.error(f"--fold 必须在 [0, {args.folds}) 内")
+    if args.vision_cache and not args.no_cache and not os.path.exists(args.vision_cache):
+        parser.error(f"vision cache 不存在: {args.vision_cache}")
+    if not os.path.exists(args.model_dir):
+        parser.error(f"Qwen 模型目录不存在: {args.model_dir}")
+    if not os.path.exists(args.ssl_backbone):
+        parser.error(f"SketchSiam backbone 不存在: {args.ssl_backbone}")
 
-
-def info(msg):
-    print(f"  ...  {msg}")
-
-
-def fail(msg, exc=None):
-    print(f"\n  [FAIL] {msg}", file=sys.stderr)
-    if exc is not None:
-        traceback.print_exc()
-    sys.exit(1)
-
-
-class Timer:
-    """with Timer() as t: ...  →  t.elapsed"""
-
-    def __enter__(self):
-        self._s = time.time()
-        return self
-
-    def __exit__(self, *a):
-        self.elapsed = time.time() - self._s
-
-
-# ---------- 参数 ----------
-
-def parse_args():
-    p = argparse.ArgumentParser(description="Stage1 smoke test")
-    p.add_argument("--img-dir", default="/workspace/data/unpack_5be0a/alter_sketch1")
-    p.add_argument(
-        "--csv-file",
-        default="/workspace/data/csv_data/005sketch_stage1_per_defect_train_002.csv",
-    )
-    p.add_argument("--vision-cache",
-                   default="/workspace/cache/vision_features.pt",
-                   help="vision_features.pt 路径")
-    p.add_argument("--teacher-cache",
-                   default="/workspace/cache/sgin_teacher_fold0.pt",
-                   help="SGIN 教师缓存路径; 传入后启用 ExpertEvidenceRouter + KD")
-    p.add_argument("--kd-weight", type=float, default=0.3,
-                   help="KD 损失权重, 默认 0.3 (开启)")
-    p.add_argument("--lr", type=float, default=8e-5,
-                   help="与 train_stage1.py 一致的 AdamW 学习率")
-    p.add_argument(
-        "--model-id",
-        default="/app/model_cache/pretrained/Qwen2.5-VL-7B-Instruct",
-    )
-    p.add_argument("--out-dir", default="/app/trained_models/smoke_test")
-    p.add_argument("--batch-size", type=int, default=2)
-    p.add_argument("--steps", type=int, default=3, help="训练 step 数 (只跑这么多就停)")
-    p.add_argument("--eval-batches", type=int, default=4, help="评估聚合跑几个 batch")
-    p.add_argument("--gen-batches", type=int, default=1, help="generate 跑几个 batch")
-    p.add_argument("--max-new-tokens", type=int, default=64, help="正式是 256, 冒烟用短一点")
-    p.add_argument("--skip-gen", action="store_true", help="跳过 generate + dump, 最快路径")
-    p.add_argument("--skip-dump", action="store_true", help="跳过 _dump_epoch_predictions")
-    p.add_argument("--tag-query-mode", choices=("text", "embedding"), default="text",
-                   help="与 train_stage1 对齐: text=标签文本编码 query; embedding=旧查表路径")
-    p.add_argument("--lang-source", choices=("tag", "tag_dim", "prompt"), default="tag",
-                   help="与 train_stage1 对齐的语言源")
-    p.add_argument("--zeroshot-tags", type=str, default=None,
-                   help="零样本自检用的标签, 逗号分隔; 默认取 TAG_TO_INDEX 前 4 个")
-    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    args = p.parse_args()
-    for option in ("vision_cache", "teacher_cache"):
-        path = getattr(args, option)
-        if path is not None:
-            setattr(args, option, path.strip() or None)
-    if not np.isfinite(args.kd_weight) or args.kd_weight < 0:
-        p.error("--kd-weight 必须是有限的非负数")
-    if not np.isfinite(args.lr) or args.lr <= 0:
-        p.error("--lr 必须是有限正数")
-    if args.kd_weight > 0 and args.teacher_cache is None:
-        p.error("--kd-weight > 0 时必须传入 --teacher-cache")
+    args.temp_dir = tempfile.mkdtemp(prefix="fusion_smoke_")
     return args
 
 
-# ---------- 1. 环境 ----------
-
-def check_env(args):
-    step("1/7 环境与依赖")
-    info(f"python      {sys.version.split()[0]}")
-    info(f"torch       {torch.__version__}")
-    import transformers
-    info(f"transformers {transformers.__version__}")
-    info(f"device      {args.device}")
-
-    if args.device == "cuda":
-        info(f"gpu         {torch.cuda.get_device_name(0)}")
-        free, total = torch.cuda.mem_get_info()
-        info(f"vram        free {free / 2**30:.1f} GiB / total {total / 2**30:.1f} GiB")
-        if free / 2**30 < 20:
-            info("警告: 可用显存 < 20 GiB, 7B + LoRA 训练可能 OOM")
-
-    required_modules = ["peft", "swanlab", "sklearn", "pandas"]
-    if args.teacher_cache is not None:
-        required_modules.append("torchvision")
-    for mod in required_modules:
-        __import__(mod)
-    ok("核心依赖 import 通过")
-
-    required_paths = [
-        (args.csv_file, "CSV"),
-        (args.model_id, "基座模型"),
+def to_train_argv(cli: argparse.Namespace) -> List[str]:
+    argv = [
+        "--csv", cli.csv,
+        "--img-dir", cli.img_dir,
+        "--model-dir", cli.model_dir,
+        "--sgin-root", cli.sgin_root,
+        "--ssl-backbone", cli.ssl_backbone,
+        "--batch-size", str(cli.batch_size),
+        "--fold", str(cli.fold),
+        "--folds", str(cli.folds),
+        "--lora-rank", str(cli.lora_rank),
+        "--merge-size", str(cli.merge_size),
+        "--lang-source", cli.lang_source,
+        "--seed", str(cli.seed),
+        "--num-workers", str(cli.num_workers),
+        "--max-new-tokens", str(cli.max_new_tokens),
+        "--output-dir", os.path.join(cli.temp_dir, "runs"),
+        "--no-swanlab",
+        "--smoke-steps", str(cli.steps),
+        "--smoke-eval-batches", str(cli.eval_batches),
+        "--gen-eval-batches", "0" if cli.skip_gen else str(cli.gen_batches),
+        "--dump-gen-batches", "0",
     ]
-    if args.vision_cache is None:
-        required_paths.append((args.img_dir, "图片目录"))
+    if cli.all_csv:
+        argv += ["--all-csv", cli.all_csv]
+    if cli.vision_cache and not cli.no_cache:
+        argv += ["--vision-cache", cli.vision_cache]
     else:
-        required_paths.append((args.vision_cache, "vision cache"))
-    if args.teacher_cache is not None:
-        required_paths.append((args.teacher_cache, "SGIN 教师缓存"))
-
-    for path, what in required_paths:
-        if not os.path.exists(path):
-            fail(f"{what} 不存在: {path}")
-        ok(f"{what} 存在: {path}")
-
-    try:
-        import sketch_model, sketch_modules, sketch_metrics, sketch_per_defect_dataset  # noqa: F401
-    except Exception as e:
-        fail("导入本地模块失败 —— 检查是否在 /root/description 下运行", e)
-    ok("sketch_* 本地模块 import 通过")
+        argv += ["--vision-cache", ""]
+    return argv
 
 
-# ---------- 2. 数据 ----------
+# ---------------------------------------------------------------------------
+# 检查运行器
+# ---------------------------------------------------------------------------
 
-def check_data(args, SketchPerDefectDataset):
-    step("2/7 数据文件与图片")
-    with Timer() as t:
-        full_dataset = SketchPerDefectDataset(
-            img_dir=args.img_dir,
-            csv_file=args.csv_file,
-            vision_cache_path=args.vision_cache,
-        )
-    ok(f"CSV 读取 {len(full_dataset)} 条, 耗时 {t.elapsed:.1f}s")
+class CheckRunner:
+    def __init__(self) -> None:
+        self.results: List[Dict[str, Any]] = []
 
-    row = full_dataset.data.iloc[0]
-    info(f"列: {list(full_dataset.data.columns)}")
-
-    sample = full_dataset[0]
-    sc = sample['scores']
-    if sc.shape != (3,):
-        fail(f"scores 期望 3 维 [total, attr, has_defect], 实际 {tuple(sc.shape)}")
-    if float(sc[2]) != float(sample['has_defect']):
-        fail(f"scores[2]={float(sc[2])} 与 has_defect={float(sample['has_defect'])} 不一致 —— "
-             f"MIL 监督 (走 scores[:,2]) 与 has_defect 参数会打架")
-    ok(f"scores={sc.tolist()}  layout=[total, attr, has_defect] 一致")
-
-    if args.vision_cache is None:
-        if not isinstance(sample['image'], Image.Image):
-            fail(f"image 不是 PIL Image, 实际 {type(sample['image'])}")
-        info(f"image size={sample['image'].size}, prompt={sample['prompt'][:30]!r}...")
-        ok("单样本 __getitem__ 通过 (图片可读)")
-    else:
-        if sample['vision_embeds'] is None or sample['vision_grid_thw'] is None:
-            fail("指定了 --vision-cache, 但样本没有 vision_embeds/vision_grid_thw")
-        info(f"cached embeds={tuple(sample['vision_embeds'].shape)}, "
-             f"grid_thw={sample['vision_grid_thw'].tolist()}, prompt={sample['prompt'][:30]!r}...")
-        ok("单样本 __getitem__ 通过 (vision cache)")
-
-    return full_dataset
-
-
-# ---------- 3. 划分 ----------
-
-def split_dataset(full_dataset, test_size=0.1):
-    """用独立的按图片名划分验证数据隔离；正式训练仍使用 all.csv 的 StratifiedKFold。"""
-    unique_images = full_dataset.data['图像名称'].unique()
-    train_imgs, val_imgs = train_test_split(unique_images, test_size=test_size, random_state=42)
-
-    is_train_row = full_dataset.data['图像名称'].isin(train_imgs).values
-    train_idx = np.flatnonzero(is_train_row)
-    val_idx = np.flatnonzero(~is_train_row)
-
-    overlap = set(full_dataset.data.iloc[train_idx]['图像名称']) & \
-              set(full_dataset.data.iloc[val_idx]['图像名称'])
-    if overlap:
-        fail(f"train/val 有 {len(overlap)} 张图片重叠 —— 划分没按图片名做, Val 指标会虚高")
-
-    return Subset(full_dataset, train_idx), Subset(full_dataset, val_idx), train_idx, val_idx
-
-
-def check_split(full_dataset):
-    step("3/7 按图片名划分 train/val")
-    with Timer() as t:
-        train_ds, val_ds, train_idx, val_idx = split_dataset(full_dataset)
-    ok(f"train {len(train_ds)} 条 / val {len(val_ds)} 条, 耗时 {t.elapsed:.1f}s")
-
-    n_train_img = full_dataset.data.iloc[train_idx]['图像名称'].nunique()
-    n_val_img = full_dataset.data.iloc[val_idx]['图像名称'].nunique()
-    info(f"train {n_train_img} 图 / val {n_val_img} 图 (没有任何一张图同时出现在两边)")
-    info(f"正样本比例 train {full_dataset.data.iloc[train_idx]['has_defect'].mean():.1%} / "
-         f"val {full_dataset.data.iloc[val_idx]['has_defect'].mean():.1%}")
-    return train_ds, val_ds, train_idx, val_idx
-
-
-# ---------- 模型 ----------
-
-def build_model(args, train_stage1):
-    step("4/7 加载基座模型 + LoRA (这步最慢, 要几分钟)")
-    with Timer() as t:
-        processor = AutoProcessor.from_pretrained(args.model_id)
-        processor.tokenizer.padding_side = "left"
-    ok(f"processor 加载完成 ({t.elapsed:.1f}s)")
-
-    with Timer() as t:
-        base_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-            args.model_id, torch_dtype=torch.bfloat16
-        )
-    ok(f"基座模型加载完成 ({t.elapsed:.1f}s)")
-
-    lora_config = LoraConfig(
-        r=64, lora_alpha=128,
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
-        lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
-    )
-    base_model = get_peft_model(base_model, lora_config)
-    base_model.gradient_checkpointing_enable()
-    base_model.enable_input_require_grads()
-    base_model.config.use_cache = False
-    ok("LoRA r=64 + gradient checkpointing 启用")
-
-    device = torch.device(args.device)
-    model = train_stage1.SketchStage1Model(
-        base_model, lambda_attr=1.5, lambda_total=0.5, lambda_mil=0.3,
-        lang_source=args.lang_source, tag_query_mode=args.tag_query_mode,
-        expert_dim=1024 if args.teacher_cache is not None else None,
-    ).to(device)
-    for param in model._vision.parameters():
-        param.requires_grad = False
-    ok("视觉编码器已冻结")
-    if args.tag_query_mode == "text" and model.lang_encoder is None:
-        fail("tag_query_mode=text 但 model.lang_encoder 为 None")
-    if args.tag_query_mode == "embedding" and model.lang_encoder is not None:
-        fail("tag_query_mode=embedding 时不应构造 lang_encoder")
-
-    n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    info(f"可训练参数 {n_trainable / 1e6:.2f} M")
-    return model, base_model, processor, device
-
-
-# ---------- 5. 训练 step ----------
-
-def check_train_steps(model, train_ds, processor, device, args, train_stage1):
-    step(f"5/7 训练 {args.steps} 个 step (forward + backward + step)")
-    collate = partial(train_stage1.custom_collate_fn, processor=processor,
-                      lang_source=args.lang_source)
-    loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True,
-                        collate_fn=collate, num_workers=0)
-    optimizer = AdamW(
-        [p for p in model.parameters() if p.requires_grad],
-        lr=args.lr,
-        weight_decay=0.01,
-    )
-
-    teacher_cache = None
-    if args.teacher_cache is not None:
-        info(f"加载教师缓存: {args.teacher_cache}")
-        teacher_cache = load_teacher_cache(args.teacher_cache)
-        info(f"教师缓存条目数: {len(teacher_cache)}")
-
-    model.train()
-    times, peak = [], 0.0
-    for i, (inputs, labels, scores, has_defect, _, _, p_embeds, p_grid,
-            dim_names, tag_names, image_names, lang_ids, lang_mask) in enumerate(loader):
-        if i >= args.steps:
-            break
-        with Timer() as t:
-            inputs = {k: v.to(device) for k, v in inputs.items()}
-            labels = labels.to(device)
-            scores = scores.to(device)
-            p_embeds, p_grid = train_stage1._move_precomputed(p_embeds, p_grid, device)
-            dim_indices = train_stage1.SketchStage1Model.dims_to_channel_indices(dim_names)
-            tag_indices = train_stage1.SketchStage1Model.tags_to_indices(tag_names)
-            lang_ids = lang_ids.to(device)
-            lang_mask = lang_mask.to(device)
-
-            teacher_F4_b, teacher_attr_b, teacher_total_b = None, None, None
-            if teacher_cache is not None:
-                teacher_F4_b, teacher_attr_b, teacher_total_b = gather_teacher_batch(
-                    teacher_cache, image_names, device=device, dtype=torch.float32,
-                )
-
-            loss, loss_dict = model(
-                inputs=inputs, labels=labels, scores=scores,
-                precomputed_embeds=p_embeds, precomputed_grid=p_grid,
-                dim_indices=dim_indices, tag_indices=tag_indices,
-                lang_ids=lang_ids, lang_mask=lang_mask,
-                teacher_F4=teacher_F4_b,
-                teacher_attr_logits=teacher_attr_b,
-                teacher_total=teacher_total_b,
-                kd_weight=args.kd_weight,
-            )
-            loss.backward()
-            if i == 0:
-                if model.lang_encoder is not None:
-                    lang_grad = model.lang_encoder.proj_in.weight.grad
-                    if lang_grad is None or not torch.isfinite(lang_grad).all():
-                        fail("LanguageQueryEncoder.proj_in 梯度缺失或包含非有限值 —— "
-                             "文本 query 路径没有吃到梯度")
-                    if lang_grad.norm().item() <= 0:
-                        fail("LanguageQueryEncoder.proj_in 梯度为零 —— "
-                             "标签文本 query 没有进入 MIL 热图")
-                else:
-                    tag_query_grad = model.mil.tag_query.weight.grad
-                    if tag_query_grad is None or not torch.isfinite(tag_query_grad).all():
-                        fail("embedding 模式下 tag_query 梯度缺失 (对照臂不可训练)")
-            torch.nn.utils.clip_grad_norm_(
-                [p for p in model.parameters() if p.requires_grad], max_norm=1.0)
-            optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
-        times.append(t.elapsed)
-        if device.type == "cuda":
-            peak = max(peak, torch.cuda.max_memory_allocated() / 2**30)
-
-        if i == 0:
-            hm = loss_dict['mil_heatmaps']
-            info(f"step 0 张量形状: pred_scores {tuple(loss_dict['pred_scores'].shape)}, "
-                 f"mil_heatmaps {tuple(hm.shape)}, scores {tuple(scores.shape)}")
-            if hm.shape[-2:] != (32, 32):
-                fail(f"mil_heatmaps 空间尺寸 {tuple(hm.shape[-2:])} != (32,32) —— "
-                     f"_pad_heatmaps 没固定尺寸, 跨 batch cat 会崩")
-            if loss_dict['pred_scores'].shape != (len(scores), 2):
-                fail(f"pred_scores 期望 [{len(scores)}, 2], 实际 {tuple(loss_dict['pred_scores'].shape)}")
-            if loss_dict['mil_logits'].shape != (len(scores),):
-                fail(
-                    f"mil_logits 期望 [{len(scores)}]，"
-                    f"实际 {tuple(loss_dict['mil_logits'].shape)}"
-                )
-            ok("形状自检通过 (单尺度 tag MIL 可训练、heatmap 固定 32x32、MIL logits 对齐)")
-
-        print(f"    step {i}: loss={loss_dict['loss_total']:.4f} "
-              f"gen={loss_dict['loss_gen']:.4f} attr={loss_dict['loss_attr']:.4f} "
-              f"mil={loss_dict['loss_mil']:.4f}  ({t.elapsed:.2f}s)")
-        swanlab.log({
-            "SmokeTrain/loss_total": loss_dict['loss_total'],
-            "SmokeTrain/loss_gen": loss_dict['loss_gen'],
-            "SmokeTrain/loss_attr": loss_dict['loss_attr'],
-            "SmokeTrain/loss_mil": loss_dict['loss_mil'],
-        }, step=i)
-        del loss, loss_dict, inputs, labels, scores
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-
-    if device.type == "cuda":
-        info(f"峰值显存 {peak:.1f} GiB")
-    avg = sum(times) / len(times)
-    # micro-step 数 = 行数 / batch_size, 不能直接拿行数当 step 数估算, 否则耗时虚高 batch_size 倍
-    n_micro_steps = -(-len(train_ds) // args.batch_size)
-    info(f"平均 {avg:.2f} s/step  →  train_ds={len(train_ds)} 行 / batch_size={args.batch_size} "
-         f"≈ {n_micro_steps} micro-step/epoch, 估算训练耗时 ≈ {avg * n_micro_steps / 3600:.1f} 小时")
-    ok(f"{len(times)} 个训练 step 全部通过")
-    return avg, n_micro_steps
-
-
-# ---------- 6. 评估聚合 ----------
-
-def check_evaluate(model, val_ds, processor, device, args, train_stage1):
-    step(f"6/7 evaluate_epoch 聚合路径 (跨 batch cat, 跑 {args.eval_batches} 个 batch)")
-    info("这一步就是上次崩的地方: torch.cat(all_mil_maps) 报 size 22 != 27")
-
-    collate = partial(train_stage1.custom_collate_fn, processor=processor,
-                      lang_source=args.lang_source)
-    loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False,
-                        collate_fn=collate, num_workers=0)
-
-    model.eval()
-    all_pred, all_tgt, all_mil, all_mil_logits, all_hd = [], [], [], [], []
-    all_image_names, all_dimension_names, all_tag_names = [], [], []
-    with torch.no_grad(), Timer() as t:
-        for i, (inputs, labels, scores, has_defect, _, _, p_embeds, p_grid,
-                dim_names, tag_names, image_names,
-                lang_ids, lang_mask) in enumerate(loader):
-            if i >= args.eval_batches:
-                break
-            inputs = {k: v.to(device) for k, v in inputs.items()}
-            labels = labels.to(device)
-            scores = scores.to(device)
-            p_embeds, p_grid = train_stage1._move_precomputed(p_embeds, p_grid, device)
-            dim_indices = train_stage1.SketchStage1Model.dims_to_channel_indices(dim_names)
-            tag_indices = train_stage1.SketchStage1Model.tags_to_indices(tag_names)
-            _, loss_dict = model(
-                inputs=inputs, labels=labels, scores=scores,
-                precomputed_embeds=p_embeds, precomputed_grid=p_grid,
-                dim_indices=dim_indices, tag_indices=tag_indices,
-                lang_ids=lang_ids.to(device), lang_mask=lang_mask.to(device),
-            )
-            all_pred.append(loss_dict['pred_scores'].float().cpu().numpy())
-            all_tgt.append(scores.float().cpu().numpy())
-            all_mil.append(loss_dict['mil_heatmaps'].float().cpu())
-            all_mil_logits.append(loss_dict['mil_logits'].float().cpu())
-            all_hd.append(has_defect.cpu())
-            all_image_names.extend(image_names)
-            all_dimension_names.extend(dim_names)
-            all_tag_names.extend(tag_names)
-
-    per_batch = [tuple(m.shape) for m in all_mil]
-    info(f"每个 batch 的 heatmap 形状: {per_batch}")
-    batch_sizes = [s.shape[0] for s in all_hd]
-    info(f"每个 batch 的样本数: {batch_sizes}")
-
-    try:
-        mil = torch.cat(all_mil)
-    except RuntimeError as e:
-        fail("torch.cat(mil_heatmaps) 失败 —— 老 bug 回来了。"
-             "检查 sketch_model.py 的 _pad_heatmaps 是否固定 size=(32,32)", e)
-
-    n_expected = sum(batch_sizes)
-    if mil.shape[0] != n_expected:
-        fail(f"cat 后样本数 {mil.shape[0]} != 各 batch 之和 {n_expected}")
-    if mil.shape[-2:] != (32, 32):
-        fail(f"cat 后空间尺寸 {tuple(mil.shape[-2:])} != (32,32) —— batch 间尺寸不一致")
-    ok(f"torch.cat 通过: heatmaps {tuple(mil.shape)}")
-
-    pred_scores = np.concatenate(all_pred)
-    target_scores = np.concatenate(all_tgt)
-    has_defect_cat = torch.cat(all_hd)
-    if pred_scores.shape[1] != 2:
-        fail(f"pred_scores 第二维期望 2, 实际 {pred_scores.shape[1]}")
-    info(f"聚合: pred_scores {pred_scores.shape}, target_scores {target_scores.shape}, "
-         f"has_defect {tuple(has_defect_cat.shape)}")
-    info(f"评估耗时 {t.elapsed:.1f}s ({len(batch_sizes)} 个 batch, "
-         f"{t.elapsed / max(len(batch_sizes), 1) * 3348 / args.batch_size / 60:.0f} 分钟估算全量 val)")
-
-    with Timer() as t:
-        metrics = train_stage1.calculate_full_stage1_metrics_v2(
-            pred_scores=pred_scores,
-            target_scores=target_scores,
-            mil_heatmaps=mil,
-            mil_logits=torch.cat(all_mil_logits),
-            has_defect=has_defect_cat,
-            image_names=all_image_names,
-            dimension_names=all_dimension_names,
-            tag_names=all_tag_names,
-            loss_gen=1.0,
-            prefix="Smoke",
-        )
-    ok(f"metrics 计算通过 ({t.elapsed:.1f}s), {len(metrics)} 个指标")
-    expected_metric_keys = (
-        "Smoke_Total_RMSE",
-        "Smoke_ImageMean_Total_RMSE",
-        "Smoke_ImageMedian_Total_RMSE",
-        "Smoke_mil/tag_macro_f1",
-    )
-    missing_metric_keys = [key for key in expected_metric_keys if key not in metrics]
-    if missing_metric_keys:
-        fail(f"缺少新评估指标 {missing_metric_keys}，实际 key: {sorted(metrics)[:15]}")
-    for k in sorted(metrics)[:6]:
-        v = metrics[k]
-        print(f"    {k} = {v:.4f}" if isinstance(v, float) else f"    {k} = {v}")
-
-    swanlab.log({k: (float(v) if isinstance(v, (float, int, np.floating, np.integer)) else str(v))
-                 for k, v in metrics.items()})
-
-    try:
-        val_rows = [[k, (float(v) if isinstance(v, (float, int, np.floating, np.integer)) else str(v))]
-                    for k, v in sorted(metrics.items())]
-        swanlab.log({"SmokeVal_Metrics_Table": swanlab.Table(columns=["metric", "value"], data=val_rows)})
-        ok("swanlab.Table 上传通过")
-    except Exception as e:
-        info(f"swanlab.Table 上传跳过 ({type(e).__name__}: {e}) —— 降级不影响正式训练")
-
-    check_zeroshot(model, val_ds, processor, device, args, train_stage1)
-    return t.elapsed
-
-
-def check_zeroshot(model, val_ds, processor, device, args, train_stage1):
-    """用 4 个 held-out 标签走一遍文本 query 路径, 确认零样本评估函数可运行。"""
-    info("零样本标签路径自检 (LanguageQueryEncoder → MIL logits)")
-
-    if model.lang_encoder is None:
-        info("tag_query_mode=embedding, 零样本路径按设计不可用, 跳过")
+    def run(self, index: int, name: str, fn: Callable[[], Optional[str]]) -> None:
+        start = time.time()
+        print(f"[{index:02d}] {name} ... ", end="", flush=True)
         try:
-            model.zeroshot_mil_logits(
-                precomputed_embeds=None, precomputed_grid=None,
-                dim_indices=None, lang_ids=None, lang_mask=None,
-            )
-        except RuntimeError as e:
-            ok(f"embedding 模式正确拒绝零样本打分: {str(e)[:60]}")
-        else:
-            fail("embedding 模式竟然允许零样本打分 —— lang_encoder 门控失效")
-        return
-
-    held_out = args.zeroshot_tags or ",".join(
-        list(train_stage1.SketchStage1Model.TAG_TO_INDEX)[:4]
-    )
-    tags = [t.strip() for t in held_out.split(",") if t.strip()]
-    loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False,
-                        collate_fn=partial(train_stage1.custom_collate_fn,
-                                           processor=processor,
-                                           lang_source=args.lang_source),
-                        num_workers=0)
-
-    def _one_batch():
-        for batch in loader:
-            yield batch
+            detail = fn()
+        except SkipCheck as exc:
+            elapsed = time.time() - start
+            print(f"SKIP | {exc}")
+            self.results.append({"index": index, "name": name,
+                                 "status": "SKIP", "seconds": elapsed})
             return
+        except CheckFailure as exc:
+            elapsed = time.time() - start
+            print("FAIL")
+            print(f"      {exc}")
+            self.results.append({"index": index, "name": name,
+                                 "status": "FAIL", "seconds": elapsed})
+            return
+        except Exception:
+            elapsed = time.time() - start
+            print("FAIL")
+            print(traceback.format_exc())
+            self.results.append({"index": index, "name": name,
+                                 "status": "FAIL", "seconds": elapsed})
+            return
+        elapsed = time.time() - start
+        suffix = f" | {detail}" if detail else ""
+        print(f"PASS ({elapsed:.1f}s){suffix}")
+        self.results.append({"index": index, "name": name,
+                             "status": "PASS", "seconds": elapsed})
 
-    with Timer() as t:
-        metrics = train_stage1.evaluate_zeroshot_tags(
-            model, _one_batch(), device, processor, tags, lang_source=args.lang_source,
+    def skip(self, index: int, name: str, reason: str) -> None:
+        print(f"[{index:02d}] {name} ... SKIP | {reason}")
+        self.results.append({"index": index, "name": name,
+                             "status": "SKIP", "seconds": 0.0})
+
+    def summary(self) -> bool:
+        print("\n" + "=" * 72)
+        for item in self.results:
+            print(f"  [{item['index']:02d}] {item['status']:<4} "
+                  f"{item['seconds']:6.1f}s  {item['name']}")
+        failed = [item for item in self.results if item["status"] == "FAIL"]
+        skipped = [item for item in self.results if item["status"] == "SKIP"]
+        print("=" * 72)
+        if failed:
+            print(f"SMOKE TEST FAILED（{len(failed)} 项失败）")
+            return False
+        note = f"，{len(skipped)} 项跳过" if skipped else ""
+        print(f"SMOKE TEST PASSED（{len(self.results) - len(skipped)} 项通过{note}）")
+        return True
+
+
+# ---------------------------------------------------------------------------
+# 环境构建
+# ---------------------------------------------------------------------------
+
+def build_env(cli: argparse.Namespace, targs: argparse.Namespace) -> Dict[str, Any]:
+    if not torch.cuda.is_available():
+        raise RuntimeError("冒烟测试需要 CUDA GPU（SGIN + Qwen2.5-VL）")
+    device = torch.device("cuda")
+    T.set_seed(targs.seed)
+
+    sgin_transform = T.transforms.Compose([
+        T.transforms.Grayscale(num_output_channels=1),
+        T.transforms.Resize((224, 224)),
+        T.transforms.ToTensor(),
+        T.transforms.Normalize(mean=[0.5], std=[0.5]),
+    ])
+
+    dataset = SketchFusionDataset(
+        img_dir=targs.img_dir,
+        csv_file=targs.csv,
+        vision_cache_path=targs.vision_cache,
+        transform=None,
+        sgin_transform=sgin_transform,
+    )
+    df, train_idx, val_idx = T.build_splits(
+        targs.csv, targs.all_csv, targs.fold, targs.folds, targs.seed
+    )
+    if len(df) != len(dataset):
+        raise RuntimeError(
+            f"CSV 行数 {len(df)} != dataset 长度 {len(dataset)}"
         )
-    if not metrics:
-        fail("零样本评估没有产出任何指标 (val batch 里找不到这些标签?)")
-    bad = [k for k, v in metrics.items() if v is not None and not np.isfinite(v)]
-    if bad:
-        fail(f"零样本指标包含非有限值: {bad}")
-    ok(f"零样本路径通过 ({t.elapsed:.1f}s, {len(metrics)} 个指标, 标签 {tags})")
+
+    tag_vocab = T.build_tag_vocab(df)
+    pos_weights = T.calculate_tag_pos_weights(
+        df, train_idx, tag_vocab,
+        smoothing=targs.mil_pos_weight_smoothing,
+        max_pos_weight=targs.mil_pos_weight_max,
+    )
+
+    processor, vlm_model = T.build_vlm(targs, device)
+    sgin_model = T.build_sgin(targs, device)
+
+    text_config = getattr(vlm_model.config, "text_config", None)
+    d_vl = int(getattr(text_config, "hidden_size", 0) or 0)
+    if d_vl <= 0:
+        raise AttributeError("无法从 Qwen config 读取 text hidden_size")
+    d_sgin = int(getattr(sgin_model, "reasoning_dim", 512))
+
+    loss_cfg = {
+        "lambda_attr": targs.lambda_attr,
+        "lambda_total": targs.lambda_total,
+        "lambda_mil": targs.lambda_mil,
+        "kd_weight": targs.kd_weight,
+        "lambda_align": targs.lambda_align,
+        "lambda_router": targs.lambda_router,
+        "lambda_desc": targs.lambda_desc,
+        "lambda_rreg": targs.lambda_rreg,
+    }
+    model = SketchFusionFramework(
+        sgin_model,
+        vlm_model,
+        d_sgin=d_sgin,
+        d_vl=d_vl,
+        num_attrs=len(DATASET_ATTR_ORDER),
+        num_tags=len(tag_vocab),
+        merge_size=targs.merge_size,
+        freeze_sgin=targs.freeze_sgin,
+        freeze_vision_encoder=True,
+        loss_cfg=loss_cfg,
+    )
+    model.set_tag_vocab(list(tag_vocab.keys()), pos_weights)
+    model.to(device)
+
+    train_collator = T.FusionCollator(
+        processor, lang_source=targs.lang_source, generation=False,
+        lang_max_length=targs.lang_max_length,
+    )
+    gen_collator = T.FusionCollator(
+        processor, lang_source=targs.lang_source, generation=True,
+        lang_max_length=targs.lang_max_length,
+    )
+
+    smoke_train_idx = train_idx[: max(targs.batch_size * targs.smoke_steps,
+                                      targs.batch_size)]
+    loader_generator = torch.Generator()
+    loader_generator.manual_seed(targs.seed)
+    train_loader = DataLoader(
+        Subset(dataset, smoke_train_idx.tolist()),
+        batch_size=targs.batch_size, shuffle=True,
+        num_workers=targs.num_workers, collate_fn=train_collator,
+        pin_memory=True, drop_last=False,
+        worker_init_fn=T.seed_worker, generator=loader_generator,
+    )
+    val_loader = DataLoader(
+        Subset(dataset, val_idx.tolist()),
+        batch_size=targs.batch_size, shuffle=False,
+        num_workers=targs.num_workers, collate_fn=train_collator,
+        pin_memory=True, drop_last=False,
+        worker_init_fn=T.seed_worker,
+    )
+    gen_loader = DataLoader(
+        Subset(dataset, val_idx.tolist()),
+        batch_size=targs.batch_size, shuffle=False,
+        num_workers=targs.num_workers, collate_fn=gen_collator,
+        pin_memory=True, drop_last=False,
+        worker_init_fn=T.seed_worker,
+    )
+
+    optimizer = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=targs.lr, weight_decay=targs.weight_decay,
+    )
+    total_steps = max(1, int(targs.smoke_steps))
+    scheduler = T.build_scheduler(
+        optimizer, total_steps, targs.warmup_ratio, targs.scheduler_type
+    )
+
+    return {
+        "cli": cli,
+        "targs": targs,
+        "device": device,
+        "dataset": dataset,
+        "df": df,
+        "train_idx": train_idx,
+        "val_idx": val_idx,
+        "tag_vocab": tag_vocab,
+        "pos_weights": pos_weights,
+        "processor": processor,
+        "tokenizer": processor.tokenizer,
+        "model": model,
+        "train_collator": train_collator,
+        "gen_collator": gen_collator,
+        "train_loader": train_loader,
+        "val_loader": val_loader,
+        "gen_loader": gen_loader,
+        "optimizer": optimizer,
+        "scheduler": scheduler,
+        "d_vl": d_vl,
+        "d_sgin": d_sgin,
+        "lang_proj_before": model.mil.lang_encoder.proj_in.weight.detach().clone(),
+    }
+
+# ---------------------------------------------------------------------------
+# 检查 1：Dataset collate 返回值
+# ---------------------------------------------------------------------------
+
+def check_collate(env: Dict[str, Any]) -> str:
+    df = env["df"]
+    batch = next(iter(env["train_loader"]))
+    env["first_batch"] = batch
+
+    required = (
+        "input_ids", "attention_mask", "scores", "has_defect", "sgin_images",
+        "vision_embeds", "vision_grid_thw", "pixel_values", "image_grid_thw",
+        "lang_ids", "lang_mask", "tag_names", "image_names", "dim_names",
+        "prompts", "target_texts", "group_ids",
+    )
+    missing = [key for key in required if key not in batch]
+    if missing:
+        raise KeyError(f"collate 缺少字段: {missing}")
+
+    bsz = len(batch["image_names"])
+    scores = batch["scores"]
+    if tuple(scores.shape) != (bsz, 7):
+        raise ValueError(f"scores 形状 {tuple(scores.shape)} != ({bsz}, 7)")
+    sgin_images = batch["sgin_images"]
+    if tuple(sgin_images.shape) != (bsz, 1, 224, 224):
+        raise ValueError(
+            f"sgin_images 形状 {tuple(sgin_images.shape)} != ({bsz}, 1, 224, 224)"
+        )
+    for key in ("input_ids", "attention_mask", "lang_ids", "lang_mask"):
+        if batch[key].dim() != 2 or batch[key].size(0) != bsz:
+            raise ValueError(f"{key} 形状异常: {tuple(batch[key].shape)}")
+    if len(batch["tag_names"]) != bsz or len(batch["group_ids"]) != bsz:
+        raise ValueError("tag_names / group_ids 长度与 batch 不一致")
+
+    if tuple(DATASET_ATTR_ORDER) != (
+        "composition", "light", "texture", "structure", "appeal"
+    ):
+        raise ValueError(f"DATASET_ATTR_ORDER 意外变化: {DATASET_ATTR_ORDER}")
+
+    name0 = str(batch["image_names"][0])
+    tag0 = str(batch["tag_names"][0])
+    rows = df[(df["图像名称"].astype(str) == name0)
+              & (df["tag"].astype(str) == tag0)]
+    if len(rows) == 0:
+        raise KeyError(f"CSV 中找不到 ({name0}, {tag0})")
+    cols = ["total_score", "composition_score", "light_score",
+            "texture_score", "structure_score", "appeal_score", "has_defect"]
+    expected = rows.iloc[0][cols].astype(float).to_numpy()
+    got = scores[0].float().cpu().numpy()
+    if not np.allclose(got, expected, atol=1e-4):
+        raise ValueError(f"score 向量与 CSV 不一致: got {got}, expected {expected}")
+
+    cache_note = "cache" if batch["vision_embeds"] is not None else "online"
+    return f"B={bsz}, vision={cache_note}, scores {tuple(scores.shape)}"
 
 
-# ---------- 7. generate + dump ----------
+# ---------------------------------------------------------------------------
+# 检查 2：Vision cache 完整性
+# ---------------------------------------------------------------------------
 
-def check_generate_and_dump(model, base_model, val_ds, val_idx, processor, device, args, train_stage1, full_dataset):
-    step(f"7/7 generate 路径 + 预测落盘 (跑 {args.gen_batches} 个 batch)")
-    collate = partial(train_stage1.custom_collate_fn, processor=processor,
-                      lang_source=args.lang_source)
-    loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False,
-                        collate_fn=collate, num_workers=0)
+def check_vision_cache(env: Dict[str, Any]) -> str:
+    cli = env["cli"]
+    dataset = env["dataset"]
+    cache = getattr(dataset, "_vision_cache", None)
+    if cli.no_cache:
+        raise SkipCheck("--no-cache：在线视觉编码路径，无 cache 可校验")
+    if cache is None:
+        raise CheckFailure("未加载 vision cache（路径为空？）")
 
-    os.makedirs(args.out_dir, exist_ok=True)
-    jsonl_path = os.path.join(args.out_dir, "smoke_epoch_details.jsonl")
-    csv_path = os.path.join(args.out_dir, "smoke_epoch_0_details.csv")
-    if os.path.exists(jsonl_path):
-        os.remove(jsonl_path)
+    merge = int(env["targs"].merge_size)
+    d_vl = int(env["d_vl"])
+    df = env["df"]
+    names = [str(v) for v in df["图像名称"].unique().tolist()]
+    missing = [name for name in names if name not in cache]
+    if missing:
+        raise CheckFailure(
+            f"{len(missing)}/{len(names)} 张图不在 cache，例如 {missing[:5]}"
+        )
 
-    model.eval()
-    with Timer() as t:
-        for i, (inputs, labels, scores, has_defect, raw_prompts, raw_images,
-                p_embeds, p_grid, dim_names, tag_names, _,
-                lang_ids, lang_mask) in enumerate(loader):
-            if i >= args.gen_batches:
-                break
-            inputs_gpu = {k: v.to(device) for k, v in inputs.items()}
-
-            gen_messages = [
-                [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": p}]}]
-                for p in raw_prompts
-            ]
-            gen_texts = [processor.apply_chat_template(m, tokenize=False, add_generation_prompt=True)
-                         for m in gen_messages]
-            if p_embeds is not None:
-                gen_inputs = processor(text=gen_texts, padding=True, return_tensors="pt")
-                gen_inputs = train_stage1._expand_cached_image_placeholders(
-                    gen_inputs, p_embeds, processor
-                )
-            else:
-                gen_inputs = processor(
-                    text=gen_texts, images=raw_images, padding=True, return_tensors="pt"
-                )
-            gen_inputs_gpu = {k: v.to(device) for k, v in gen_inputs.items()}
-            p_embeds, p_grid = train_stage1._move_precomputed(p_embeds, p_grid, device)
-            dim_indices = train_stage1.SketchStage1Model.dims_to_channel_indices(dim_names)
-            tag_indices = train_stage1.SketchStage1Model.tags_to_indices(tag_names)
-
-            gen_ids, pred_scores = model.generate(
-                inputs=gen_inputs_gpu, max_new_tokens=args.max_new_tokens,
-                precomputed_embeds=p_embeds, precomputed_grid=p_grid,
-                dim_indices=dim_indices, tag_indices=tag_indices,
-                lang_ids=lang_ids.to(device), lang_mask=lang_mask.to(device),
+    grids: set = set()
+    for name in names:
+        entry = cache[name]
+        grid = entry["grid_thw"].reshape(-1)
+        embeds = entry["embeds"]
+        if grid.numel() != 3:
+            raise CheckFailure(f"{name}: grid_thw 不是 3 个元素: {grid.tolist()}")
+        _, h, w = (int(v) for v in grid.tolist())
+        expected = (h // merge) * (w // merge)
+        if embeds.dim() != 2 or embeds.size(0) != expected:
+            raise CheckFailure(
+                f"{name}: embeds {tuple(embeds.shape)} != 期望 ({expected}, D)"
             )
+        if embeds.size(1) != d_vl:
+            raise CheckFailure(f"{name}: embed 维度 {embeds.size(1)} != {d_vl}")
+        if not torch.isfinite(embeds[:8].float()).all():
+            raise CheckFailure(f"{name}: embed 前 8 行存在 NaN/Inf")
+        grids.add((h // merge, w // merge))
+    if grids != {(16, 16)}:
+        raise CheckFailure(f"merger 网格不是统一的 16×16: {sorted(grids)}")
+    return f"{len(names)} 张图, grid 16×16, D={d_vl}"
 
-            n_expected = len(raw_prompts)
-            if gen_ids.size(0) != n_expected:
-                fail(f"generate 返回 {gen_ids.size(0)} 条, 输入 {n_expected} 条")
-            if pred_scores.shape != (n_expected, 2):
-                fail(f"generate 的 pred_scores 期望 [{n_expected}, 2], 实际 {tuple(pred_scores.shape)}")
 
-            if i == 0:
-                txt = processor.tokenizer.decode(gen_ids[0], skip_special_tokens=True)
-                info(f"生成样例: {txt[:100]!r}")
-                ok(f"generate 形状自检通过 (gen_ids {tuple(gen_ids.shape)}, "
-                   f"pred_scores {tuple(pred_scores.shape)})")
+# ---------------------------------------------------------------------------
+# 检查 3：<|image_pad|> 展开
+# ---------------------------------------------------------------------------
 
-            del gen_ids, pred_scores, gen_inputs_gpu, gen_inputs
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
-    ok(f"generate {args.gen_batches} 个 batch 通过 ({t.elapsed:.1f}s, 正式用 max_new_tokens=256 会更慢)")
+def check_placeholder_expand(env: Dict[str, Any]) -> str:
+    batch = env.get("first_batch") or next(iter(env["train_loader"]))
+    collator = env["train_collator"]
+    pad_id = int(collator.pad_token_id)
+    image_pad = int(collator.image_pad_token_id)
+    embeds = batch["vision_embeds"]
+    ids = batch["input_ids"]
+    mask = batch["attention_mask"]
 
-    if args.skip_dump:
-        info("--skip-dump, 跳过落盘")
-        return
+    if embeds is not None:
+        for i in range(ids.size(0)):
+            count = int(((ids[i] == image_pad) & (mask[i] == 1)).sum())
+            expected = int(embeds[i].size(0))
+            if count != expected:
+                raise CheckFailure(
+                    f"样本 {i}: 占位符 {count} != patch 数 {expected}"
+                )
+        real_note = f"B={ids.size(0)}, 每样本占位符 == patch 数"
+    else:
+        real_note = "无 cache（在线编码路径）, 仅单元测试"
+
+    # 单元测试：1 → N 展开
+    one = torch.tensor([[DEFAULT_IM_START_TOKEN_ID, image_pad, 100]])
+    one_mask = torch.ones_like(one)
+    emb = [torch.zeros(7, env["d_vl"])]
+    out_ids, out_mask = T.expand_image_placeholders(
+        one, one_mask, emb, pad_id, "right", image_pad,
+    )
+    if int((out_ids[0] == image_pad).sum()) != 7:
+        raise CheckFailure("1→7 展开后占位符数量不是 7")
+    if out_ids.size(1) != 9 or int(out_mask.sum()) != 9:
+        raise CheckFailure(
+            f"展开后长度 {out_ids.size(1)} / mask {int(out_mask.sum())} != 9"
+        )
+
+    # 单元测试：占位符数与 patch 数不一致必须报错
+    two = torch.tensor([[DEFAULT_IM_START_TOKEN_ID, image_pad, image_pad, 100]])
+    try:
+        T.expand_image_placeholders(
+            two, torch.ones_like(two), emb, pad_id, "right", image_pad,
+        )
+    except ValueError:
+        pass
+    else:
+        raise CheckFailure("占位符数不匹配时未抛 ValueError")
+
+    return real_note
+
+
+# ---------------------------------------------------------------------------
+# 检查 4：MIL 单尺度兼容（text query）
+# ---------------------------------------------------------------------------
+
+def check_mil_module(env: Dict[str, Any]) -> str:
+    model: SketchFusionFramework = env["model"]
+    device = env["device"]
+    mil = model.mil
+    inner = mil.mil
+    d_vl = int(env["d_vl"])
+
+    if getattr(inner, "tag_query_mode", None) != "text":
+        raise CheckFailure(
+            f"tag_query_mode={getattr(inner, 'tag_query_mode', None)} != text"
+        )
+    conv_shape = tuple(inner.conv.weight.shape)
+    if conv_shape != (4, d_vl, 1, 1):
+        raise CheckFailure(f"conv 权重形状 {conv_shape} != (4, {d_vl}, 1, 1)")
+    key_shape = tuple(inner.tag_key.weight.shape)
+    if key_shape != (256, d_vl, 1, 1):
+        raise CheckFailure(f"tag_key 权重形状 {key_shape} != (256, {d_vl}, 1, 1)")
+
+    dtype = next(mil.parameters()).dtype
+    patches = [torch.randn(256, d_vl, device=device, dtype=dtype)]
+    grid = torch.tensor([[1, 32, 32]], device=device)
+    lang_embeds = torch.randn(1, 5, d_vl, device=device, dtype=dtype)
+    lang_mask = torch.ones(1, 5, device=device, dtype=torch.long)
+    with torch.no_grad():
+        out = mil(patches, grid, lang_embeds, lang_mask)
+    logits = out["logits"]
+    heatmaps = out["heatmaps"]
+    if tuple(logits.shape) != (1,):
+        raise CheckFailure(f"合成 forward logits 形状 {tuple(logits.shape)} != (1,)")
+    if len(heatmaps) != 1 or tuple(heatmaps[0].shape) != (1, 1, 16, 16):
+        raise CheckFailure(
+            f"合成 forward heatmap 形状异常: "
+            f"{[tuple(h.shape) for h in heatmaps]}"
+        )
+    if not torch.isfinite(logits).all():
+        raise CheckFailure("合成 forward logits 存在 NaN/Inf")
+    return f"text query, conv {conv_shape}, 合成 16×16 forward OK"
+
+
+class SkipCheck(Exception):
+    """当前环境不适用（例如 --no-cache / --skip-gen）。"""
+
+
+class CheckFailure(AssertionError):
+    """检查项失败。"""
+
+
+# ---------------------------------------------------------------------------
+# 共享：一次真实 forward + backward（供检查 5/6/7/8 使用）
+# ---------------------------------------------------------------------------
+
+def run_manual_step(env: Dict[str, Any]) -> None:
+    model: SketchFusionFramework = env["model"]
+    device = env["device"]
+    targs = env["targs"]
+    collator = env["train_collator"]
+
+    batch = next(iter(env["train_loader"]))
+    env["step_batch"] = batch
+    batch_m = T.materialize_batch(
+        batch, model, device, collator.pad_token_id,
+        collator.padding_side, collator.image_pad_token_id,
+    )
 
     model.train()
-    with Timer() as t:
-        try:
-            train_stage1._dump_epoch_predictions(
-                model, loader, device, processor, full_dataset,
-                val_idx, csv_path, jsonl_path, epoch=0,
-                max_batches=args.gen_batches,
-            )
-        except Exception as e:
-            fail("_dump_epoch_predictions 失败 (索引映射或落盘问题)", e)
-    ok(f"落盘通过 ({t.elapsed:.1f}s)")
+    with T.autocast_context(device, bool(targs.amp)):
+        out = model(batch_m, compute_generation=True)
+        loss = out["loss"]
+    if not torch.isfinite(loss.detach()):
+        raise CheckFailure(f"loss 非有限值: {out['loss_terms']}")
+    bad_terms = {
+        key: value for key, value in out["loss_terms"].items()
+        if not np.isfinite(value)
+    }
+    if bad_terms:
+        raise CheckFailure(f"loss 分项存在 NaN/Inf: {bad_terms}")
 
-    n_jsonl = sum(1 for _ in open(jsonl_path, encoding="utf-8"))
-    info(f"JSONL {n_jsonl} 行 → {jsonl_path}")
-    info(f"CSV → {csv_path}")
+    loss.backward()
 
-    import csv as _csv
-    with open(csv_path, encoding="utf-8") as f:
-        rows = list(_csv.DictReader(f))
-    if len(rows) != n_jsonl:
-        fail(f"CSV {len(rows)} 行 != JSONL {n_jsonl} 行 —— 两条落盘路径样本数不一致")
-    ok(f"CSV 与 JSONL 都是 {len(rows)} 条, 对齐")
+    def collect(module) -> List[float]:
+        if module is None:
+            return []
+        return [
+            float(param.grad.detach().float().norm())
+            for param in module.parameters()
+            if param.grad is not None
+        ]
 
-    first = rows[0]
-    for col in ("image_name", "has_defect", "pred_total", "target_total", "mil_mean"):
-        if col not in first:
-            fail(f"CSV 缺列 {col}: {list(first.keys())}")
-    info(f"样例: {first['image_name']} has_defect={first['has_defect']} "
-         f"T_tot={first['target_total']} P_tot={first['pred_total']} mil={first['mil_mean']}")
-    ok("CSV 列结构通过")
+    env["grad_norms"] = {
+        prefix: collect(getattr(model, prefix, None))
+        for prefix in T.FUSION_STATE_PREFIXES
+    }
+    env["lora_grad_norms"] = [
+        float(param.grad.detach().float().norm())
+        for name, param in model.named_parameters()
+        if "lora_" in name and param.grad is not None
+    ]
+    env["sgin_grad_norms"] = [
+        float(param.grad.detach().float().norm())
+        for param in model.sgin_branch.sgin.parameters()
+        if param.grad is not None
+    ]
+    env["lang_grad_norms"] = (
+        collect(model.mil.lang_encoder.proj_in)
+        + collect(model.mil.lang_encoder.proj_out)
+    )
+    env["step_out"] = out
+    env["step_batch_m"] = batch_m
+    model.zero_grad(set_to_none=True)
 
 
-# ---------- main ----------
+# ---------------------------------------------------------------------------
+# 检查 5：Language query 梯度
+# ---------------------------------------------------------------------------
 
-def main():
-    args = parse_args()
-    print("Stage1 冒烟测试 —— 只验证能否跑通, 不产出正式权重/日志")
-    print(f"输出目录: {args.out_dir}")
+def check_lang_query_grads(env: Dict[str, Any]) -> str:
+    if "step_out" not in env:
+        run_manual_step(env)
+    model: SketchFusionFramework = env["model"]
+    encoder = model.mil.lang_encoder
+    shapes = []
+    for name in ("proj_in", "proj_out"):
+        module = getattr(encoder, name, None)
+        if module is None:
+            raise CheckFailure(f"LanguageQueryEncoder 缺少 {name}")
+        weight = next(module.parameters())
+        shapes.append((name, tuple(weight.shape)))
+    expected_in = (env["d_vl"], 256)
+    if shapes[0][1] != expected_in:
+        raise CheckFailure(f"proj_in 形状 {shapes[0][1]} != {expected_in}")
 
-    import train_stage1
-    from sketch_per_defect_dataset import SketchPerDefectDataset
+    norms = env["lang_grad_norms"]
+    if not norms or max(norms) <= 0.0:
+        raise CheckFailure(
+            f"language query 投影层无梯度: {norms[:8]}"
+        )
+    return f"proj_in {shapes[0][1]}, grad norm max={max(norms):.2e}"
 
-    check_env(args)
-    full_dataset = check_data(args, SketchPerDefectDataset)
-    train_ds, val_ds, train_idx, val_idx = check_split(full_dataset)
 
-    swanlab.init(
-        project="Sketch-Stage1",
-        experiment_name=f"SmokeTest-{time.strftime('%m%d-%H%M')}",
-        config={
-            "mode": "smoke_test",
-            "batch_size": args.batch_size,
-            "steps": args.steps,
-            "eval_batches": args.eval_batches,
-            "gen_batches": args.gen_batches,
-            "lr": args.lr,
-            "kd_weight": args.kd_weight,
-            "device": args.device,
-            "tag_query_mode": args.tag_query_mode,
-            "lang_source": args.lang_source,
-            "vision_cache": args.vision_cache,
-            "teacher_cache": args.teacher_cache,
+# ---------------------------------------------------------------------------
+# 检查 6：Tag 条件化热图
+# ---------------------------------------------------------------------------
+
+def check_heatmap(env: Dict[str, Any]) -> str:
+    if "step_out" not in env:
+        run_manual_step(env)
+    heatmaps = env["step_out"].get("mil_heatmaps") or []
+    if not heatmaps:
+        raise CheckFailure("mil_heatmaps 为空（vision_embeds/lang_ids 未进入 forward）")
+    shapes = [tuple(h.shape) for h in heatmaps]
+    if any(shape != (1, 1, 16, 16) for shape in shapes):
+        raise CheckFailure(f"热图形状异常: {shapes}")
+
+    flat = torch.stack([h[0, 0].float() for h in heatmaps], dim=0)
+    flat = flat / (flat.sum(dim=(1, 2), keepdim=True) + 1e-8)
+    entropy = -(
+        flat.clamp_min(1e-8) * flat.clamp_min(1e-8).log()
+    ).sum(dim=(1, 2))
+    if float(entropy.min()) <= 0.1:
+        raise CheckFailure(
+            f"热图塌缩: entropy={[round(float(v), 3) for v in entropy]}"
+        )
+    return (f"B={len(heatmaps)}, 16×16, "
+            f"entropy min={float(entropy.min()):.2f}")
+
+
+# ---------------------------------------------------------------------------
+# 检查 7：MIL logits 形状
+# ---------------------------------------------------------------------------
+
+def check_mil_logits(env: Dict[str, Any]) -> str:
+    if "step_out" not in env:
+        run_manual_step(env)
+    logits = env["step_out"].get("mil_logits")
+    if logits is None:
+        raise CheckFailure("mil_logits 为 None（MIL 分支未执行）")
+    bsz = len(env["step_batch"]["image_names"])
+    if tuple(logits.shape) != (bsz,):
+        raise CheckFailure(f"mil_logits 形状 {tuple(logits.shape)} != ({bsz},)")
+    if not torch.isfinite(logits.float()).all():
+        raise CheckFailure("mil_logits 存在 NaN/Inf")
+    return f"[{bsz}] = {[round(float(v), 3) for v in logits.float().cpu()[:4]]}"
+
+
+# ---------------------------------------------------------------------------
+# 检查 8：训练反向传播 + 真实训练循环
+# ---------------------------------------------------------------------------
+
+def check_backward(env: Dict[str, Any]) -> str:
+    if "step_out" not in env:
+        run_manual_step(env)
+    model: SketchFusionFramework = env["model"]
+
+    for prefix in T.FUSION_STATE_PREFIXES:
+        norms = env["grad_norms"].get(prefix) or []
+        if not any(norm > 0.0 for norm in norms):
+            raise CheckFailure(f"融合模块 {prefix} 没有拿到梯度")
+
+    if not any(norm > 0.0 for norm in env["lora_grad_norms"]):
+        raise CheckFailure("LoRA 参数没有拿到梯度")
+
+    unfrozen_visual = [
+        name for name, param in model.vlm_model.named_parameters()
+        if "visual" in name and param.requires_grad
+    ]
+    if unfrozen_visual:
+        raise CheckFailure(
+            f"vision encoder 未冻结: {unfrozen_visual[:5]}"
+        )
+
+    if not env["targs"].freeze_sgin and not any(
+        norm > 0.0 for norm in env["sgin_grad_norms"]
+    ):
+        raise CheckFailure("SGIN 分支没有拿到梯度")
+
+    logger = T.SwanLogger(False, "smoke", "smoke", {})
+    stats, global_step = T.train_one_epoch(
+        model, env["train_loader"], env["optimizer"], env["scheduler"],
+        env["device"], env["targs"],
+        env["train_collator"].pad_token_id,
+        env["train_collator"].padding_side,
+        env["train_collator"].image_pad_token_id,
+        1, logger, 0, log_every=1,
+    )
+    env["train_stats"] = stats
+    env["global_step"] = global_step
+
+    changed = not torch.equal(
+        env["lang_proj_before"],
+        model.mil.lang_encoder.proj_in.weight.detach(),
+    )
+    if not changed:
+        raise CheckFailure("训练循环结束后 language query 投影未更新")
+
+    loss_all = float(stats.get("loss_total_all", float("nan")))
+    if not np.isfinite(loss_all):
+        raise CheckFailure(f"训练统计 loss 非有限: {stats}")
+    return (f"steps={global_step}, loss={loss_all:.3f}, "
+            f"lr={stats.get('lr', float('nan')):.2e}")
+
+
+# ---------------------------------------------------------------------------
+# 检查 9：Val 跨 batch 聚合
+# ---------------------------------------------------------------------------
+
+def check_evaluate(env: Dict[str, Any]) -> str:
+    model: SketchFusionFramework = env["model"]
+    targs = env["targs"]
+    collator = env["train_collator"]
+    val_loader = env["val_loader"]
+
+    pad_id = int(collator.pad_token_id)
+    metrics = T.evaluate(
+        model, val_loader, env["device"], targs,
+        pad_id, collator.padding_side, collator.image_pad_token_id,
+    )
+    env["eval_metrics"] = metrics
+    if not metrics:
+        raise CheckFailure("evaluate 返回空指标")
+
+    limit = min(len(val_loader), int(targs.smoke_eval_batches))
+    expected_rows = min(len(env["val_idx"]),
+                        limit * int(targs.batch_size))
+    if metrics["num_rows"] != expected_rows:
+        raise CheckFailure(
+            f"聚合行数 {metrics['num_rows']} != 期望 {expected_rows}"
+        )
+    if metrics["num_images"] <= 0:
+        raise CheckFailure("num_images <= 0")
+
+    if not np.isfinite(metrics.get("loss", float("nan"))):
+        raise CheckFailure(f"val loss 非有限: {metrics.get('loss')}")
+    for source in ("fused", "sgin", "qwen"):
+        block = metrics.get(source)
+        if not block:
+            raise CheckFailure(f"缺少 {source} 指标块")
+        rmse = float(block["total_row"]["rmse"])
+        if not np.isfinite(rmse):
+            raise CheckFailure(f"{source}.total_row.rmse 非有限: {rmse}")
+    return (f"rows={metrics['num_rows']}, images={metrics['num_images']}, "
+            f"fused RMSE={metrics['fused']['total_row']['rmse']:.3f}")
+
+
+# ---------------------------------------------------------------------------
+# 检查 10：生成评分位置 + 生成闭环
+# ---------------------------------------------------------------------------
+
+def check_labels_and_generation(env: Dict[str, Any]) -> str:
+    cli = env["cli"]
+    targs = env["targs"]
+    collator = env["train_collator"]
+    tokenizer = env["tokenizer"]
+    model: SketchFusionFramework = env["model"]
+    device = env["device"]
+
+    img_start = tokenizer.convert_tokens_to_ids("<|im_start|>")
+    if img_start is None or int(img_start) != DEFAULT_IM_START_TOKEN_ID:
+        raise CheckFailure(
+            f"<|im_start|> id={img_start} != {DEFAULT_IM_START_TOKEN_ID}"
+        )
+
+    batch = env.get("first_batch") or next(iter(env["train_loader"]))
+    labels = T.build_answer_labels(
+        batch["input_ids"], batch["attention_mask"],
+        int(collator.pad_token_id),
+    )
+    bsz = labels.size(0)
+    answer_tokens = 0
+    for i in range(bsz):
+        row = batch["input_ids"][i].tolist()
+        mask = batch["attention_mask"][i].tolist()
+        starts = [j for j, tok in enumerate(row) if tok == DEFAULT_IM_START_TOKEN_ID]
+        if not starts:
+            raise CheckFailure(f"样本 {i} 没有 <|im_start|> header")
+        cut = starts[-1] + 2
+        if int((labels[i, :cut] != -100).sum()) > 0:
+            raise CheckFailure(f"样本 {i}: assistant header 之前出现监督标签")
+        pad_positions = [j for j, m in enumerate(mask) if m == 0]
+        if pad_positions and int((labels[i, pad_positions] != -100).sum()) > 0:
+            raise CheckFailure(f"样本 {i}: pad 位置出现监督标签")
+        answer_tokens += int((labels[i] != -100).sum())
+    if answer_tokens == 0:
+        raise CheckFailure("整个 batch 没有任何答案监督 token")
+
+    if cli.skip_gen:
+        raise SkipCheck(f"label 边界 OK（{answer_tokens} 个答案 token）；--skip-gen")
+
+    gen_collator = env["gen_collator"]
+    out = T.evaluate_generation(
+        model, env["gen_loader"], tokenizer, device, targs,
+        max_batches=int(cli.gen_batches),
+    )
+    records = out.get("records") or []
+    if not records:
+        raise CheckFailure("生成评估没有产生 records")
+    for rec in records:
+        if not isinstance(rec.get("generated"), str):
+            raise CheckFailure(f"record 缺少 generated 文本: {rec}")
+    total_rmse = float(out["metrics"]["total"]["rmse"])
+    if not np.isfinite(total_rmse):
+        raise CheckFailure(f"生成闭环 total RMSE 非有限: {total_rmse}")
+    note = f"{records[0]['generated'][:24]!r}" if records else ""
+    return (f"answer_tokens={answer_tokens}, gen={len(records)} 条, "
+            f"RMSE={total_rmse:.3f}, 例: {note}")
+
+
+# ---------------------------------------------------------------------------
+# 检查 11：预测明细落盘（JSONL 往返）
+# ---------------------------------------------------------------------------
+
+def check_dump_jsonl(env: Dict[str, Any]) -> str:
+    cli = env["cli"]
+    path = os.path.join(cli.temp_dir, "gen_records.jsonl")
+    records = [
+        {
+            "image_name": "0001.png",
+            "dimension": "构图",
+            "tag": "主体偏移",
+            "prompt": "请描述这张素描的构图问题。",
+            "generated": "画面主体明显偏向左侧，重心失衡。",
+            "reference": "主体偏离画面中心，构图失衡。",
+            "total_gt": 72.5,
+            "total_pred": 70.125,
         },
+        {
+            "image_name": "0002.png",
+            "dimension": "明暗",
+            "tag": "灰度过平",
+            "generated": "明暗对比不足，缺乏层次。",
+            "total_gt": 65.0,
+            "total_pred": 66.25,
+        },
+    ]
+    T.dump_generation_records(records, path)
+    if not os.path.exists(path):
+        raise CheckFailure(f"JSONL 未生成: {path}")
+    with open(path, "r", encoding="utf-8") as handle:
+        loaded = [json.loads(line) for line in handle if line.strip()]
+    if len(loaded) != len(records):
+        raise CheckFailure(f"JSONL 行数 {len(loaded)} != {len(records)}")
+    if loaded[0]["tag"] != records[0]["tag"]:
+        raise CheckFailure("JSONL 中文内容往返不一致")
+    with open(path, "rb") as handle:
+        raw = handle.read()
+    if "构图".encode("utf-8") not in raw:
+        raise CheckFailure("JSONL 未按 UTF-8 编码写入中文")
+    return f"{len(loaded)} 条 UTF-8 JSONL OK"
+
+
+# ---------------------------------------------------------------------------
+# 检查 12：Custom heads 可序列化
+# ---------------------------------------------------------------------------
+
+def check_custom_heads(env: Dict[str, Any]) -> str:
+    cli = env["cli"]
+    model: SketchFusionFramework = env["model"]
+
+    heads: Dict[str, torch.Tensor] = {}
+    for prefix in T.FUSION_STATE_PREFIXES:
+        module = getattr(model, prefix, None)
+        if module is None:
+            raise CheckFailure(f"model 缺少融合模块 {prefix}")
+        state = module.state_dict()
+        if not state:
+            raise CheckFailure(f"{prefix}.state_dict() 为空")
+        for key, value in state.items():
+            heads[f"{prefix}.{key}"] = value.detach().cpu()
+    if "mil_pos_weight" not in heads:
+        heads["mil_pos_weight"] = model.mil_pos_weight.detach().cpu()
+
+    path = os.path.join(cli.temp_dir, "custom_heads.pt")
+    torch.save(heads, path)
+    loaded = torch.load(path, map_location="cpu", weights_only=False)
+    if set(loaded.keys()) != set(heads.keys()):
+        raise CheckFailure("custom_heads.pt 键集合不一致")
+    if not torch.equal(loaded["mil_pos_weight"], heads["mil_pos_weight"]):
+        raise CheckFailure("mil_pos_weight 往返不一致")
+    for prefix in T.FUSION_STATE_PREFIXES:
+        n = sum(1 for key in loaded if key.startswith(prefix + "."))
+        if n == 0:
+            raise CheckFailure(f"checkpoint 中缺少 {prefix} 权重")
+    return f"{len(loaded)} 个张量, {len(T.FUSION_STATE_PREFIXES)} 个模块"
+
+
+# ---------------------------------------------------------------------------
+# 检查 13：无泄露（打乱答案区 token 后评分与描述 embedding 不变）
+# ---------------------------------------------------------------------------
+
+def check_no_leak(env: Dict[str, Any]) -> str:
+    model: SketchFusionFramework = env["model"]
+    device = env["device"]
+    targs = env["targs"]
+    collator = env["train_collator"]
+
+    batch = next(iter(env["train_loader"]))
+    batch_m = T.materialize_batch(
+        batch, model, device, collator.pad_token_id,
+        collator.padding_side, collator.image_pad_token_id,
     )
-    ok("swanlab.init 通过 —— 正式训练不会因为 Table/Text API 崩")
 
-    model, base_model, processor, device = build_model(args, train_stage1)
-    tag_pos_weights, tag_weight_records = train_stage1.calculate_tag_mil_pos_weights(
-        full_dataset.data,
-        train_idx,
-        train_stage1.SketchStage1Model.TAG_TO_INDEX,
-        smoothing=1.0,
-        max_pos_weight=10.0,
-    )
-    model.configure_tag_mil_pos_weights(tag_pos_weights)
-    info(
-        "按 train split 注入 tag MIL pos_weight: "
-        f"min={min(tag_pos_weights):.3f}, max={max(tag_pos_weights):.3f}, "
-        f"tags={len(tag_weight_records)}"
-    )
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad(), T.autocast_context(device, bool(targs.amp)):
+            base = model(batch_m, compute_generation=False)
 
-    step_s, n_micro_steps = check_train_steps(model, train_ds, processor, device, args, train_stage1)
-    eval_s = check_evaluate(model, val_ds, processor, device, args, train_stage1)
+            tampered = dict(batch_m)
+            ids = batch_m["input_ids"].clone()
+            labels = batch_m["labels"]
+            gen = torch.Generator(device="cpu").manual_seed(int(targs.seed))
+            answer_mask = (labels != -100) & (batch_m["attention_mask"] > 0)
+            rand_ids = torch.randint(1000, 5000, ids.shape, generator=gen).to(ids.device)
+            ids[answer_mask] = rand_ids[answer_mask]
+            tampered["input_ids"] = ids
+            tampered["labels"] = labels
+            swapped = model(tampered, compute_generation=False)
+    finally:
+        model.train(was_training)
 
-    if args.skip_gen:
-        step("7/7 跳过 generate (--skip-gen)")
-    else:
-        check_generate_and_dump(model, base_model, val_ds, val_idx, processor, device,
-                                args, train_stage1, full_dataset)
+    if torch.equal(ids, batch_m["input_ids"]):
+        raise SkipCheck("batch 内没有答案 token 可篡改（生成评估专用 batch？）")
+    if not torch.allclose(base["desc_embed"].float(), swapped["desc_embed"].float(),
+                          atol=1e-3, rtol=1e-3):
+        raise CheckFailure(
+            f"篡改答案 token 后 desc_embed 变化: "
+            f"max|Δ|={float((base['desc_embed'] - swapped['desc_embed']).abs().max()):.2e}"
+        )
+    if not torch.allclose(base["pred_total"].float(), swapped["pred_total"].float(),
+                          atol=1e-3, rtol=1e-3):
+        raise CheckFailure(
+            f"篡改答案 token 后 pred_total 变化: "
+            f"max|Δ|={float((base['pred_total'] - swapped['pred_total']).abs().max()):.2e}"
+        )
+    if not torch.equal(base["sgin_total"], swapped["sgin_total"]):
+        raise CheckFailure("篡改答案 token 后 SGIN 总分变化（不应经过文本分支）")
+    return "篡改答案区后 desc_embed / pred_total / sgin_total 均不变"
 
-    # 估算正式训练耗时, 直接抄进 readme (micro-step 数已按 batch_size 折算, 不是行数)
-    est_train_h = step_s * n_micro_steps / 3600
-    est_val_min = eval_s / max(args.eval_batches, 1) * (len(val_ds) / args.batch_size) / 60
 
-    print(f"\n{'=' * 78}")
-    print("冒烟测试全部通过 —— 正式训练不会在同样的地方崩")
-    print('=' * 78)
-    print(f"  总耗时            {time.time() - _T0:.0f}s")
-    print(f"  训练 step 平均    {step_s:.2f} s/step")
-    print(f"  训练段估算        ≈ {est_train_h:.1f} 小时 ({n_micro_steps} micro-step/epoch, batch_size={args.batch_size})")
-    print(f"  Val 全量估算      ≈ {est_val_min:.0f} 分钟 ({len(val_ds)} 条)")
-    print(f"  Train 全量估算    ≈ {est_val_min * (len(train_ds) / len(val_ds)):.0f} 分钟 ({len(train_ds)} 条, epochs=1 时会跑)")
-    print(f"\n  把上面三行填进 readme 的「耗时基准」表格。")
-    print(f"  现在可以开始正式训练: screen -S stage1 → python train_stage1.py\n")
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+CHECKS: Sequence[tuple] = (
+    ("Dataset collate 返回值", check_collate),
+    ("Vision cache 完整性", check_vision_cache),
+    ("<|image_pad|> 展开", check_placeholder_expand),
+    ("MIL 单尺度兼容", check_mil_module),
+    ("Language query 梯度", check_lang_query_grads),
+    ("Tag 条件化热图", check_heatmap),
+    ("MIL logits 形状", check_mil_logits),
+    ("训练反向传播", check_backward),
+    ("Val 跨 batch 聚合", check_evaluate),
+    ("生成评分位置", check_labels_and_generation),
+    ("预测明细落盘", check_dump_jsonl),
+    ("Custom heads 可序列化", check_custom_heads),
+    ("无泄露", check_no_leak),
+)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    cli = parse_smoke_args(argv)
+    print("=" * 72)
+    print("SGIN + Qwen2.5-VL 融合架构冒烟测试")
+    print(f"  csv={cli.csv}  fold={cli.fold}/{cli.folds}")
+    print(f"  vision={'online' if (cli.no_cache or not cli.vision_cache) else cli.vision_cache}")
+    print(f"  steps={cli.steps}  eval_batches={cli.eval_batches}  "
+          f"gen_batches={cli.gen_batches}")
+    print(f"  temp={cli.temp_dir}")
+    print("=" * 72)
+
+    runner = CheckRunner()
+    try:
+        targs = T.parse_args(to_train_argv(cli))
+        env = build_env(cli, targs)
+    except Exception:
+        print(traceback.format_exc())
+        print("SMOKE TEST FAILED（环境构建失败）")
+        if not cli.keep_temp:
+            shutil.rmtree(cli.temp_dir, ignore_errors=True)
+        return 1
 
     try:
-        swanlab.log({
-            "SmokeSummary/total_time_s": time.time() - _T0,
-            "SmokeSummary/avg_step_s": step_s,
-            "SmokeSummary/est_train_h": est_train_h,
-            "SmokeSummary/est_val_min": est_val_min,
-        })
-        swanlab.finish()
-        ok("swanlab.finish —— 指标全部上传完毕")
-    except Exception as e:
-        info(f"swanlab.finish 跳过 ({type(e).__name__}: {e})")
+        for index, (name, fn) in enumerate(CHECKS, start=1):
+            runner.run(index, name, lambda fn=fn: fn(env))
+        ok = runner.summary()
+    finally:
+        if cli.keep_temp:
+            print(f"[smoke] 临时目录保留: {cli.temp_dir}")
+        else:
+            shutil.rmtree(cli.temp_dir, ignore_errors=True)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print("\n中断")
-        sys.exit(130)
+    sys.exit(main())
