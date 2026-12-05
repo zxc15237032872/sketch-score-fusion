@@ -30,6 +30,16 @@ v3 的评分聚合结构与 v2 不同，需要重新训练，不能直接混用�
 
 ## 服务器执行
 
+推荐在 JupyterLab 打开 [run_experiments.ipynb](run_experiments.ipynb)。Notebook 集中配置
+Fold、seed、训练轮数、学习率、SwanLab 和消融开关，按单元执行环境检查、数据检查、
+两步验证与正式训练。正式任务使用 `experiment_runner.py` 在后台运行，重复点击会检查
+已有任务；内核重启后重新运行初始化、配置和“查看当前任务”即可恢复查看。
+
+默认实验目录是 `/workspace/runs/description21/`，每次运行保存独立日志、命令、退出码和
+checkpoint，支持指标汇总、曲线、已保存模型评估和可选中断。API Key 使用隐藏输入，
+不写入 Notebook 或运行参数；提交 Notebook 前保持输出为空。后台任务依赖服务器容器持续运行。
+Notebook 的 checkpoint 入口仅用于评估，未实现恢复优化器的断点续训。
+
 在服务器的项目代码目录执行（目录可由已有 `PROJECT_DIR` 指定）：
 
 ```bash
