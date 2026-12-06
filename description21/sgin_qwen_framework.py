@@ -86,10 +86,11 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
         self.image_index = {normalize_image_key(p.name): p for p in self.image_dir.iterdir()
                             if p.is_file() and p.suffix.lower() in ('.jpg', '.jpeg', '.png', '.bmp', '.webp')}
         self.image_transform = build_transform()
-        if sgin_train_augmentation not in ('none', 'photometric'):
+        if sgin_train_augmentation not in ('none', 'photometric', 'first_point'):
             raise ValueError('Unknown SGIN training augmentation')
         self.sgin_train_augmentation = sgin_train_augmentation
-        self.training_image_transform = build_training_transform()
+        self.training_image_transform = build_training_transform(
+            horizontal_flip=sgin_train_augmentation == 'first_point')
         self.train(self.training)
 
     def train(self, mode=True):
@@ -111,7 +112,7 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
     def prepare_sgin_evidence(self, image_names, device):
         images = []
         transform = (self.training_image_transform
-                     if self.training and self.sgin_train_augmentation == 'photometric'
+                     if self.training and self.sgin_train_augmentation != 'none'
                      else self.image_transform)
         for name in image_names:
             path = self.image_index.get(normalize_image_key(name))

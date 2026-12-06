@@ -68,10 +68,11 @@ def build_transform():
 
 
 def build_training_transform(*, horizontal_flip=False):
-    """Reuse SGIN photometric jitter; keep directional diagnosis labels aligned.
+    """Original SGIN augmentation, with an explicit horizontal-flip switch.
 
-    horizontal_flip=True is reserved for the original score-only reference test.
-    The joint image/text trainer never enables it without remapping descriptions.
+    first_point enables the original flip and jitter; photometric omits the flip.
+    The dataset's 273 left/right substring matches are one symmetric sentence,
+    not directional defect labels, and do not justify disabling the flip.
     """
     from torchvision import transforms
     steps = [transforms.Resize((224, 224))]

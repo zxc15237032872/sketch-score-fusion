@@ -10,7 +10,7 @@
 
 打开 `run_experiments.ipynb`，依次执行初始化、配置、环境/数据检查、SwanLab 登录、训练协议只读核对（可选两步训练），再运行第 6 节“正式训练”。正式训练直接显示在该单元下方，单元保持 `[*]`，直到训练、验证和模型保存完成；点击“中断内核”可停止本次训练。默认不再启动独立后台任务。
 
-服务器脚本位于 `/workspace/description21/train_two_pass.py`，Notebook 位于 `/workspace/description21/run_experiments.ipynb`；结果位于 `/workspace/runs/description21/`。当前默认 `TRAINING_PROTOCOL="sgin_aligned_v1"`、`EPOCHS=1`、`RESUME_CHECKPOINT=None`：从原完整SGIN初始化一个独立实验，尚未启动训练。历史两轮的结果和权重保留。
+服务器脚本位于 `/workspace/description21/train_two_pass.py`，Notebook 位于 `/workspace/description21/run_experiments.ipynb`；结果位于 `/workspace/runs/description21/`。当前默认 `TRAINING_PROTOCOL="sgin_aligned_v2"`、`EPOCHS=1`、`RESUME_CHECKPOINT=None`：从原完整SGIN初始化一个独立实验，尚未启动训练。历史两轮的结果和权重保留。
 
 所有训练（含两步检查）均启用在线 SwanLab，初始化失败时明确报错。已登录的服务器自动复用凭据；密钥不进入 Notebook、命令行或 Git。SDK 要求 `swanlab>=0.10.4,<0.11`。每次运行输出 SwanLab 链接，同时把完整标量先写入本地 `metric_events.jsonl`，便于排查上传问题。SDK 单独安装在服务器 `/workspace/.venvs/swanlab-tracking` 时，Notebook 优先使用该 Python；它继承服务器现有训练依赖。
 
@@ -18,16 +18,16 @@
 
 根目录 `SGIN/` 原样保留用户提供的第一研究点源码；来源、原参数和逐文件哈希见 [SGIN_REFERENCE.json](SGIN_REFERENCE.json)。该网络与项目内SGIN只有前向接口拆分差异，未发现评分层被替换。参考源码的独立expert/student选轮记录保留，当前第二点仍按用户指定的五属性平均QWK＋总分SROCC选best。
 
-| 配置 | 历史两轮 `legacy_epoch12` | 当前Notebook `sgin_aligned_v1` |
+| 配置 | 历史两轮 `legacy_epoch12` | 当前Notebook `sgin_aligned_v2` |
 |---|---|---|
 | 物理图片batch / 累积 | 1 / 1 | 1 / 16 |
 | 每轮优化器更新（1071张图） | 1071 | 67（最后一组15张） |
-| SGIN训练增强 | 无 | 原亮度/对比度增强；保留方向 |
+| SGIN训练增强 | 无 | 原水平翻转＋亮度/对比度增强 |
 | SGIN weight decay | 0.01 | 2e-5，与参考相同 |
 | SGIN / 桥学习率 | 1e-5 / 8e-5 | 1e-5 / 8e-5，分别记录 |
 | 原评分损失 / 双向Q-Former | 原实现 | 保持不变 |
 
-每张图仍只计算一次评分监督；每组按真实图片数平均梯度，最后不足16张时不按16错误缩小。裁剪、优化器和调度器仅在累积完成后各执行一次。SGIN与全部Tag使用同一次亮度/对比度增强，验证不增强。当前 `photometric` 配置没有启用原SGIN的水平翻转，属于与原协议的差异。纠正此前理由：273行“左/右”关键词命中全部是“构图比例拿捏得当，画面上下左右的空间分配较为均衡。”，该句并未指定左侧/右侧缺陷，不能据此推断翻转会造成文字错配。SGIN BatchNorm运行统计继续冻结，**累积16并不等价于原物理batch16的BatchNorm行为**。
+每张图仍只计算一次评分监督；每组按真实图片数平均梯度，最后不足16张时不按16错误缩小。裁剪、优化器和调度器仅在累积完成后各执行一次。SGIN与全部Tag使用同一次水平翻转及亮度/对比度增强，验证不增强。当前默认 `first_point` 已恢复原水平翻转，`photometric` 仅保留作之前配置的复核选项。纠正此前理由：273行“左/右”关键词命中全部是“构图比例拿捏得当，画面上下左右的空间分配较为均衡。”，该句并未指定左侧/右侧缺陷，不能据此推断翻转会造成文字错配。SGIN BatchNorm运行统计继续冻结，**累积16并不等价于原物理batch16的BatchNorm行为**。
 
 本次从已训练完整专家继续微调，所以保留SGIN lr=1e-5，没有照搬参考从SSL起训的5e-5；当前constant调度也不是参考的cosine。参数修正不保证超过第一点，需要后续实验验证。新配置改变了优化协议，不能接作旧epoch3；程序会拒绝该混用。若继续旧两轮，选择 `legacy_epoch12`、填写原last路径并增加累计EPOCHS。
 

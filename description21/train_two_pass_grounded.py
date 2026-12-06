@@ -1564,8 +1564,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sgin-lr", type=float, default=1e-5)
     parser.add_argument('--sgin-weight-decay', type=float, default=None,
                         help='SGIN 专用 weight decay；None 保持历史实验的共享配置')
-    parser.add_argument('--sgin-train-augmentation', choices=('none', 'photometric'), default='none',
-                        help='photometric 使用原亮度/对比度增强；保留方向以对齐缺陷文字，验证确定性')
+    parser.add_argument('--sgin-train-augmentation', choices=('none', 'photometric', 'first_point'), default='none',
+                        help='first_point 使用原SGIN水平翻转及亮度/对比度增强；photometric仅后者，验证确定性')
     parser.add_argument('--gradient-accumulation-steps', type=int, default=1,
                         help='累计图片微批次后更新一次；有效图片 batch=物理 batch×累积次数')
     parser.add_argument('--check-training-protocol-only', action='store_true',
