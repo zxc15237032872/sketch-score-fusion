@@ -4,6 +4,8 @@
 
 当前论文设计、作者代码来源、方法适配边界、损失依据和实验矩阵见 [RESEARCH_DESIGN.md](RESEARCH_DESIGN.md)。旧 [RESEARCH_NOTES.md](RESEARCH_NOTES.md) 仅为 v3 历史记录。
 
+本轮 [核查与真实验证记录](REVIEW_REPORT.md)：29 项本地测试和服务器完整 12 层双向查询桥的两步 7B 训练/验证/生成均通过；这不代表已经完成五折性能比较。
+
 ## 当前默认架构：SGIN 最终评分 + Qwen 缺陷描述
 
 `run_experiments.ipynb` 和 `train_two_pass.py` 默认使用 `--scoring-model sgin --interaction-mode qformer`，架构标识为 `sgin_qwen_qformer_v2`。实时运行完整 SGIN，双向桥执行 [BLIP-2 作者 LAVIS 的完整 Q-Former 源码](https://github.com/salesforce/LAVIS/blob/05cb670f47296522e24e7727e366b4a997d28582/lavis/models/blip2_models/Qformer.py)，原文件、BSD 许可证、固定 commit、SHA256 和唯一导入路径适配记录均在 `third_party/lavis_qformer/`。
