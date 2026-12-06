@@ -1,8 +1,9 @@
 """
-稠密 Patch MIL Two-Pass 的兼容训练入口。
+SGIN 最终评分 + Qwen 缺陷描述的正式训练入口。
 
 原始 Tag 行级重复评分实现已保留在 train_two_pass_baseline.py，便于论文消融；
-本文件默认启动图片级聚合评分、Tag 条件化稠密 Patch MIL 的新实现。
+默认实时运行 SGIN，语言证据在原 SGIN 评分头之前融合。
+历史 Qwen 隐藏表征评分路径仅在显式 --scoring-model qwen_legacy 时启用。
 """
 
 from train_two_pass_grounded import main

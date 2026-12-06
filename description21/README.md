@@ -1,6 +1,53 @@
-# 当前主线：关系证据与属性集合聚合（v3，2026-12-05）
+# description21：SGIN 评分与 Qwen 缺陷描述
 
-正式入口仍为 `train_two_pass.py`，调用 `train_two_pass_grounded.py`。
+用户于 2026-12-06 明确确认：**最终五属性分和总分由 SGIN 评分分支输出，Qwen 负责缺陷描述；两者通过交互增强评分与描述。** 第二研究点的评分目标是尽量超过第一研究点的 SGIN 基线，能否提升需要公平对照实验验证。后续实现与实验必须先读取项目根目录的 [AGENTS.md](../AGENTS.md)。
+
+## 当前默认架构：SGIN 最终评分 + Qwen 缺陷描述
+
+`run_experiments.ipynb` 和 `train_two_pass.py` 默认使用 `--scoring-model sgin`，架构标识为 `sgin_qwen_interaction_v1`。实时运行完整 SGIN，不读取冻结教师特征缓存来代替评分分支：
+
+```text
+原图 → SGIN 骨干 + 图网络 → 原始图节点、属性先验
+                     │                 │
+                     │                 └→ Tag 条件化 Patch/图证据 → Soft Prompt
+                     │                                            ↓
+                     │                     Pass 1 摘要 + Tag 问题 → Qwen → 缺陷文字
+                     │                                            │
+                     │                     答案前上下文表征 → 同图 Tag 集合聚合
+                     │                                            │
+                     └──────────── 有界语言反馈 ← 六个语义槽 ──────┘
+                                      ↓
+                              SGIN 原 attr_heads / total_head
+                                      ↓
+                              最终五属性分和总分
+```
+
+语言反馈只修改评分头之前的图节点，没有独立 Qwen 评分头或分数相加路由。反馈投影零初始化，使起点保持同一 SGIN 的输出；反馈幅度按节点尺度限制为 0.1。评分损失每张图只计算一次，反向更新 SGIN，图片级语言梯度使用 replay 回传。文本分支使用实时 SGIN 证据的 detached 副本，避免多次微批次反向重复消耗 SGIN 计算图。SGIN 的 BatchNorm 固定已有统计量以支持图片 batch=1，参数仍参与评分训练。
+
+Notebook 默认 `SGIN_INIT = "checkpoint"`，恢复 `/workspace/ckpt/_model_tavar_geye37_nossl_Fold020260308_133317_best_expert.pth` 的完整骨干、图网络和评分头，SGIN 学习率为 `1e-5`。这次不直接加载 `epoch100` 骨干。若要从 SketchSiam 骨干重新训练，显式选 `SGIN_INIT = "sketchsiam"` / `--sgin-init sketchsiam`，使用 `/workspace/ckpt/resnet50_sketch_epoch100.pth`；该模式下图网络和评分头从头训练。非零 Fold 的完整 checkpoint 必须来自对应 Fold。
+
+验证同时记录最终评分和同图对照：
+
+- `Val_Image_Total_*`：交互后的 SGIN 最终评分。
+- `Val_SGIN_Initial_Total_MAE/RMSE`：初始化时冻结快照的分数，之后不随训练变化；若选择 SketchSiam 模式，这只是未训练评分头的起点，不能当作第一研究点的已训练基线。
+- `Val_SGIN_Unconditioned_Total_MAE/RMSE`：当前训练后的 SGIN 在没有语言反馈时的分数。
+- `Val_SGIN_RMSE_Improvement`：初始化快照 RMSE 减最终 RMSE，正值表示本次验证更低；正式优劣仍需完整验证、原始切分核对和多次实验。
+
+Notebook 提供 `LANGUAGE_FEEDBACK = False` 作为关闭语言反馈的对照。运行检查：
+
+```bash
+python -m unittest test_sgin_qwen test_research_pipeline -v
+python train_two_pass.py --check-data-only
+python train_two_pass.py --small --small-n 10 --max-train-steps 2 --max-val-batches 1 --gen-eval-batches 1 --tag-micro-batch-size 2 --verify-replay --no-save --no-swanlab
+```
+
+正式训练在 Notebook 的后台训练单元启动，每轮训练结束自动验证。保存内容包括完整实时 SGIN、初始化对照模型、语言反馈与聚合模块、LoRA、优化器和切分/权重哈希。新架构会拒绝旧 v3 checkpoint，避免误把 Qwen 评分头恢复为当前模型。
+
+历史 Qwen 表征评分路径仅在显式 `--scoring-model qwen_legacy` 时启用；下方 v3 的教师缓存、评分头、默认架构等说明都属于该历史路径。`train_fusion.py` / `fusion_framework.py` 也保留作旧实验，未作为当前默认入口。
+
+## 历史实现记录：关系证据与属性集合聚合（v3，2026-12-05）
+
+以下段落记录旧 v3 实现；只有显式 `--scoring-model qwen_legacy` 才使用其中的 Qwen 评分路径。
 本轮在图片级 Two-Pass 主线上引入 **Set Transformer 作者的完整实现**，
 没有把其编码器/解码器缩减为一次 attention pooling。
 源代码、固定 commit、SHA256 和 MIT 许可位于 `third_party/set_transformer/`。
@@ -94,8 +141,8 @@ python train_two_pass.py --eval-checkpoint /你的实际运行目录/best --gen-
 默认保留 `replay`，并使用相同序列、padding、随机状态重算评分梯度。
 本地测试已比较启用 dropout 时重放与完整计算图的参数更新。
 
-目前本地只验证了代码、实际 CSV、CPU 合成回归测试和小型随机 Qwen2.5-VL 接口。
-没有运行服务器上的 7B 权重和真实图像训练；准确率、生成质量和论文贡献均需要实验验证。
+已验证代码、实际 CSV、CPU 合成回归测试和小型随机 Qwen2.5-VL 接口。
+2026-12-06 还在服务器上使用真实 7B 权重及现有数据/缓存完成了 2 个训练 step、有限验证及文本生成，约 74 秒；未保存模型权重，未使用 SwanLab。该测试对应上述现有 Two-Pass 路径；完整评分效果、生成质量和用户要求的 SGIN 最终评分架构仍需验证。
 
 以下内容是历次实验的历史记录。与本节或 `RESEARCH_NOTES.md` 冲突时，以当前实现为准；
 历史文献清单不等于本项目已复现这些论文。

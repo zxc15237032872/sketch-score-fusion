@@ -382,6 +382,7 @@ def prepare_image_evidence(
     pass1_records: Mapping[str, GroundingRecord],
     teacher_cache: Mapping[str, Mapping[str, Tensor]],
     device: torch.device,
+    model=None,
 ) -> Dict[str, object]:
     """按图片读取一次完整 F4 网格、图节点和 Pass 1 文字摘要。"""
     image_names = plan.get("image_names")
@@ -394,6 +395,9 @@ def prepare_image_evidence(
         if record is None:
             raise KeyError(f"Pass 1 缓存缺少图片 {image_key}")
         pass1_texts.append(record.text)
+    if hasattr(model, "prepare_sgin_evidence"):
+        return {"pass1_texts": pass1_texts,
+                **model.prepare_sgin_evidence(image_names, device)}
     f4, graph_nodes, sgin_scores = gather_grounded_two_pass_batch(
         teacher_cache,
         image_names,
@@ -792,6 +796,28 @@ class QwenPass2TextBatchBuilder:
         return result
 
 
+def load_live_sgin(args):
+    from SGIN.models.sgin_network import SGINet
+    model = SGINet(pretrained=False)
+    if args.sgin_init == "checkpoint":
+        if not os.path.isfile(args.sgin_checkpoint):
+            raise FileNotFoundError(f"完整 SGIN checkpoint 不存在: {args.sgin_checkpoint}")
+        matches = re.findall(r"fold(\d+?)(?=(?:20\d{6})|[^0-9]|$)",
+                             os.path.basename(args.sgin_checkpoint), flags=re.IGNORECASE)
+        if len(matches) != 1 or int(matches[0]) != args.fold:
+            raise ValueError("SGIN checkpoint 的 Fold 必须与当前训练 Fold 一致")
+        state = torch.load(args.sgin_checkpoint, map_location="cpu", weights_only=False)
+        if isinstance(state, dict) and "state_dict" in state:
+            state = state["state_dict"]
+        model.load_state_dict(state, strict=True)
+        print(f"[SGIN] 恢复完整评分模型（含原属性头和总分头）: {args.sgin_checkpoint}")
+    else:
+        from train_fusion import load_sketchsiam_backbone
+        load_sketchsiam_backbone(model, args.ssl_backbone)
+        print("[SGIN] SketchSiam epoch100 骨干初始化；图网络和评分头需从头训练")
+    return model
+
+
 def prepare_model(
     args: argparse.Namespace,
     device: torch.device,
@@ -825,7 +851,17 @@ def prepare_model(
     if hasattr(base_model, "enable_input_require_grads"):
         base_model.enable_input_require_grads()
 
-    framework = GroundedTwoPassCollaborativeFramework(
+    framework_class = GroundedTwoPassCollaborativeFramework
+    sgin_options = {}
+    if args.scoring_model == "sgin":
+        from sgin_qwen_framework import SGINQwenCollaborativeFramework
+        framework_class = SGINQwenCollaborativeFramework
+        sgin_options = dict(sgin_model=load_live_sgin(args), image_dir=args.img_dir,
+                            language_feedback=not args.disable_language_feedback,
+                            feedback_strength=args.sgin_feedback_strength,
+                            baseline_loss_weight=args.sgin_base_loss_weight)
+    framework = framework_class(
+        **sgin_options,
         vlm_model=base_model,
         tokenizer=processor.tokenizer,
         d_sgin=args.d_sgin,
@@ -855,6 +891,7 @@ def prepare_model(
         f"[Model] Qwen hidden={d_vl}, LoRA r={args.lora_rank}, "
         f"冻结视觉参数={frozen_visual_parameters:,}"
     )
+    print(f"[ScoreSource] {getattr(framework, 'score_source', 'Qwen hidden -> legacy score heads')}")
     return framework, processor
 
 
@@ -912,6 +949,7 @@ def train_epoch(
             pass1_records=pass1_records,
             teacher_cache=teacher_cache,
             device=device,
+            model=model,
         )
         tags = plan["tags"]
         image_indices = plan["image_indices"]
@@ -987,6 +1025,7 @@ def train_epoch(
                 gt_scores=gt_scores.to(device=device),
                 gt_total_scores=gt_total_scores.to(device=device),
                 teacher_scores=evidence["sgin_scores"],  # type: ignore[arg-type]
+                score_evidence=evidence,
             )
         if not torch.isfinite(image_loss):
             raise FloatingPointError(f"Non-finite image loss: {image_components}")
@@ -1100,6 +1139,7 @@ def evaluate_epoch(
     model.eval()
     pred_scores, gt_scores = [], []
     pred_totals, gt_totals = [], []
+    initial_totals, unconditioned_totals = [], []
     tag_logits, tag_targets = [], []
     all_tag_names: List[str] = []
     generations: List[Dict[str, str]] = []
@@ -1115,6 +1155,7 @@ def evaluate_epoch(
             pass1_records=pass1_records,
             teacher_cache=teacher_cache,
             device=device,
+            model=model,
         )
         tags = plan["tags"]
         image_indices = plan["image_indices"]
@@ -1191,7 +1232,10 @@ def evaluate_epoch(
                 image_indices=image_indices.to(device=device),
                 num_images=len(image_keys),
             )
-            score_batch, total_batch = model.predict_image_scores(image_features)
+            score_batch, total_batch = model.predict_image_scores(image_features, score_evidence=evidence)
+        if "initial_total" in evidence:
+            initial_totals.append(evidence["initial_total"].float().cpu().numpy())
+            unconditioned_totals.append(evidence["base_total"].float().cpu().numpy())
         pred_scores.append(score_batch.float().cpu().numpy())
         pred_totals.append(total_batch.float().cpu().numpy())
         gt_scores.append(gt_score_batch.float().cpu().numpy())
@@ -1210,6 +1254,14 @@ def evaluate_epoch(
         tag_targets=np.concatenate(tag_targets, axis=0),
         tag_names=all_tag_names,
     )
+    if initial_totals:
+        target = np.concatenate(gt_totals)
+        for label, predictions in (("Initial", initial_totals), ("Unconditioned", unconditioned_totals)):
+            values = np.concatenate(predictions)
+            metrics[f"Val_SGIN_{label}_Total_MAE"] = float(np.abs(values - target).mean())
+            metrics[f"Val_SGIN_{label}_Total_RMSE"] = float(np.sqrt(np.square(values - target).mean()))
+        metrics["Val_SGIN_RMSE_Improvement"] = (metrics["Val_SGIN_Initial_Total_RMSE"]
+                                               - metrics["Val_Image_Total_RMSE"])
     references = {(str(sample["image_key"]), str(row["tag"])): str(row["target_text"])
                   for sample in getattr(dataloader.dataset, "samples", [])
                   for row in sample["tag_rows"]}
@@ -1276,6 +1328,8 @@ def load_checkpoint_for_evaluation(model, checkpoint_dir: str, args) -> None:
     shape_options = ("fold", "lora_rank", "d_sgin", "d_f4", "mil_attention_dim",
                      "adapter_hidden_dim", "num_prefix_tokens", "patch_context",
                      "tag_aggregator", "set_hidden_dim", "set_num_heads", "set_num_inds")
+    if getattr(model, "score_source", None):
+        shape_options += ("scoring_model", "disable_language_feedback", "sgin_feedback_strength")
     for key in shape_options:
         if saved.get("args", {}).get(key) != getattr(args, key):
             raise ValueError(f"Evaluation option --{key.replace('_', '-')} differs from checkpoint")
@@ -1444,7 +1498,18 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--all-csv", default=os.environ.get("ALL_CSV_PATH", "/workspace/data/csv_data/all.csv"))
     parser.add_argument("--img-dir", default=os.environ.get("IMAGE_DIR", "/workspace/data/unpack_5be0a/alter_sketch1"),
-                        help="Only used when a missing SGIN cache must be exported")
+                        help="实时 SGIN 评分分支每张图均读取原图")
+    parser.add_argument("--scoring-model", choices=("sgin", "qwen_legacy"), default="sgin",
+                        help="默认最终分数由实时 SGIN 原评分头输出；qwen_legacy 仅供历史实验")
+    parser.add_argument("--sgin-init", choices=("checkpoint", "sketchsiam"), default="checkpoint")
+    parser.add_argument("--sgin-checkpoint", default="/workspace/ckpt/_model_tavar_geye37_nossl_Fold020260308_133317_best_expert.pth",
+                        help="checkpoint 初始化时恢复完整 SGIN，包括第一研究点的评分头")
+    parser.add_argument("--ssl-backbone", default="/workspace/ckpt/resnet50_sketch_epoch100.pth",
+                        help="仅 --sgin-init sketchsiam 时使用；只初始化骨干，评分头从头训练")
+    parser.add_argument("--sgin-lr", type=float, default=1e-5)
+    parser.add_argument("--disable-language-feedback", action="store_true", help="消融：关闭语言到 SGIN 图节点的反馈")
+    parser.add_argument("--sgin-feedback-strength", type=float, default=0.1)
+    parser.add_argument("--sgin-base-loss-weight", type=float, default=0.2)
     parser.add_argument(
         "--pass1-cache",
         default="/workspace/cache/pass1_grounding.json",
@@ -1578,7 +1643,7 @@ def main() -> None:
     set_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(
-        f"[Setup] architecture=grounded_two_pass_v3, device={device}, "
+        f"[Setup] scoring_model={args.scoring_model}, device={device}, "
         f"fold={args.fold}, seed={args.seed}, score_gradient_mode={args.score_gradient_mode}"
     )
     all_dataframe, image_targets = load_image_score_targets(args.all_csv)
@@ -1610,26 +1675,32 @@ def main() -> None:
         print("DATA CHECK PASSED (CSV/folds only; model and caches were not checked)")
         return
 
-    _export_teacher_cache_if_missing(args)
-    validate_teacher_provenance(
-        teacher_cache=args.teacher_cache,
-        fold=args.fold,
-        allow_unverified=args.allow_unverified_teacher_cache,
-    )
+    if args.scoring_model == "qwen_legacy":
+        _export_teacher_cache_if_missing(args)
+        validate_teacher_provenance(
+            teacher_cache=args.teacher_cache, fold=args.fold,
+            allow_unverified=args.allow_unverified_teacher_cache,
+        )
     pass1_records = load_grounding_records(
         path=args.pass1_cache,
         normalize_key=normalize_image_key,
         max_regions=1,
     )
-    teacher_cache = load_teacher_cache(args.teacher_cache)
+    teacher_cache = load_teacher_cache(args.teacher_cache) if args.scoring_model == "qwen_legacy" else {}
     needed_keys = set(train_rows["image_key"]) | set(val_rows["image_key"])
-    ensure_dense_patch_cache_coverage(
-        image_keys=needed_keys,
-        pass1_records=pass1_records,
-        teacher_cache=teacher_cache,
-        d_f4=args.d_f4,
-        d_sgin=args.d_sgin,
-    )
+    if args.scoring_model == "qwen_legacy":
+        ensure_dense_patch_cache_coverage(
+            image_keys=needed_keys, pass1_records=pass1_records,
+            teacher_cache=teacher_cache, d_f4=args.d_f4, d_sgin=args.d_sgin,
+        )
+    else:
+        missing = sorted(needed_keys - set(pass1_records))
+        if missing:
+            raise KeyError(f"Pass 1 缓存缺少图片: {missing[:5]}")
+        if not os.path.isdir(args.img_dir):
+            raise FileNotFoundError(args.img_dir)
+        if args.sgin_lr <= 0 or args.sgin_feedback_strength < 0 or args.sgin_base_loss_weight < 0:
+            raise ValueError("SGIN 学习率须为正数，反馈强度及基线损失权重不可为负数")
     pass1_text_lengths = [len(pass1_records[key].text) for key in sorted(needed_keys)]
     print(
         f"[Pass1] images={len(pass1_text_lengths)}, "
@@ -1682,8 +1753,16 @@ def main() -> None:
     ]
     if not trainable_parameters:
         raise RuntimeError("没有可训练参数；请检查 LoRA 与 Grounded Two-Pass 配置")
+    parameter_groups = trainable_parameters
+    if args.scoring_model == "sgin":
+        sgin_parameters = list(model.sgin.parameters())
+        sgin_ids = {id(parameter) for parameter in sgin_parameters}
+        parameter_groups = [
+            {"params": [p for p in trainable_parameters if id(p) not in sgin_ids], "lr": args.lr},
+            {"params": [p for p in sgin_parameters if p.requires_grad], "lr": args.sgin_lr},
+        ]
     optimizer = AdamW(
-        trainable_parameters,
+        parameter_groups,
         lr=args.lr,
         weight_decay=args.weight_decay,
     )
@@ -1729,12 +1808,16 @@ def main() -> None:
         json.dump({"seed": args.seed, "fold": args.fold, "folds": 5,
                    "all_csv_sha256": sha256_file(args.all_csv),
                    "tag_csv_sha256": sha256_file(args.per_defect_csv),
-                   "teacher_cache_sha256": sha256_file(args.teacher_cache),
+                    "score_source": getattr(model, "score_source", "qwen_legacy"),
+                    "teacher_cache_sha256": sha256_file(args.teacher_cache) if args.scoring_model == "qwen_legacy" else None,
+                    "sgin_initialization": args.sgin_init if args.scoring_model == "sgin" else None,
+                    "sgin_initialization_sha256": sha256_file(args.sgin_checkpoint if args.sgin_init == "checkpoint" else args.ssl_backbone) if args.scoring_model == "sgin" else None,
                    "pass1_cache_sha256": sha256_file(args.pass1_cache),
                    "source_sha256": {name: sha256_file(os.path.join(os.path.dirname(__file__), name))
                                      for name in ("grounded_two_pass_framework.py", "research_modules.py",
                                                   "train_two_pass_grounded.py", "third_party/set_transformer/modules.py",
-                                                  "third_party/set_transformer/models.py")},
+                                                   "third_party/set_transformer/models.py",
+                                                   "sgin_qwen_framework.py", "SGIN/models/sgin_network.py")},
                    "train_images": sorted(train_keys), "val_images": sorted(val_keys)},
                   file, ensure_ascii=False, indent=2)
     with open(os.path.join(run_dir, "tag_pos_weights.json"), "w", encoding="utf-8") as file:

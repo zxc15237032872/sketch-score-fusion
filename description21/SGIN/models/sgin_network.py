@@ -137,7 +137,8 @@ class SGINet(nn.Module):
             nn.Linear(256, 1)
         )
 
-    def forward(self, x):
+    def encode_image(self, x):
+        """Return the native F4 map and refined graph nodes before scoring."""
         x = self.backbone.conv1(x)
         x = self.backbone.bn1(x)
         x = self.backbone.relu(x)
@@ -161,6 +162,13 @@ class SGINet(nn.Module):
 
         refined_nodes = self.aag(feat_global, feat_attrs_list)
 
+        return l4, refined_nodes
+
+    def score_nodes(self, refined_nodes):
+        """Score graph features with the original, checkpoint-compatible heads."""
+        if refined_nodes.ndim != 3 or refined_nodes.shape[1:] != (6, self.reasoning_dim):
+            raise ValueError("SGIN score_nodes expects [B,6,reasoning_dim]")
+
         refined_global = refined_nodes[:, 0, :]
         refined_attrs = refined_nodes[:, 1:, :]
 
@@ -171,3 +179,7 @@ class SGINet(nn.Module):
         total_score = self.total_head(refined_global)
 
         return total_score, attrs_output
+
+    def forward(self, x):
+        _, refined_nodes = self.encode_image(x)
+        return self.score_nodes(refined_nodes)

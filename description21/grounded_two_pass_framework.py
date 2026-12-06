@@ -979,7 +979,7 @@ class GroundedTwoPassCollaborativeFramework(nn.Module):
         """将同一图片的 Tag 表征聚合为图片级表征。"""
         return self.tag_set_aggregator(tag_features, image_indices, num_images)
 
-    def predict_image_scores(self, image_features: Tensor) -> Tuple[Tensor, Tensor]:
+    def predict_image_scores(self, image_features: Tensor, score_evidence=None) -> Tuple[Tensor, Tensor]:
         """从图片级聚合表征预测五属性分和总分。"""
         if image_features.ndim not in (2, 3):
             raise ValueError("image_features must be [B,D] or [B,6,D]")
@@ -1009,6 +1009,7 @@ class GroundedTwoPassCollaborativeFramework(nn.Module):
         gt_scores: Tensor,
         gt_total_scores: Tensor,
         teacher_scores: Tensor,
+        score_evidence=None,
     ) -> Tuple[Tensor, Dict[str, Tensor], Tensor, Tensor, Tensor]:
         """聚合同图 Tag 后计算一次图片级评分、蒸馏和 profile 对齐损失。"""
         image_features, tag_attention = self.aggregate_tag_features(
