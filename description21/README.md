@@ -43,7 +43,7 @@ Notebook 默认 `SGIN_INIT = "checkpoint"`，恢复 `/workspace/ckpt/_model_tava
 - `Val_SGIN_Unconditioned_Total_MAE/RMSE`：当前训练后的 SGIN 在没有语言反馈时的分数。
 - `Val_SGIN_RMSE_Improvement`：初始化快照 RMSE 减最终 RMSE，正值表示本次验证更低；正式优劣仍需完整验证、原始切分核对和多次实验。
 
-Notebook 用 `EXPERIMENT_PRESET` 选择 `full`、`no_language_feedback`、`no_visual_bridge`、`no_interaction`、`residual_bridge`、`no_patch_relations`、`no_score_to_language_gradient`。初始化、Fold、seed、原评分损失及训练预算在对照中保持一致。默认配置 5 个 epoch；两步验证会独立覆盖为 1 个 epoch、最多 2 step。运行检查：
+Notebook 用 `EXPERIMENT_PRESET` 选择 `full`、`no_language_feedback`、`no_visual_bridge`、`no_interaction`、`residual_bridge`、`no_patch_relations`、`no_score_to_language_gradient`。初始化、Fold、seed、原评分损失及训练预算在对照中保持一致。按用户当前要求，默认先跑完整 1 个 epoch 观察耗时；两步验证仍独立限制为最多 2 step。运行检查：
 
 ```bash
 python -m unittest test_qformer_pipeline test_sgin_qwen test_research_pipeline -v
