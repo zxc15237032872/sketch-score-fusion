@@ -28,7 +28,7 @@
 - 用户最新提供根目录 `SGIN/` 第一研究点源码，授权对照修正、推送GitHub并同步服务器。该目录作为原始参考保留，`description21/SGIN_REFERENCE.json` 记录来源、参数及跨平台规范化SHA256；样例数据不提交。原网络与嵌入版仅有前向接口拆分差异，不能声称两者层结构不同。
 - 当前Notebook默认独立协议 `sgin_aligned_v2`：物理图片batch1、梯度累积16（有效16，每轮67次更新）、SGIN原水平翻转及亮度/对比度增强、SGIN weight decay=2e-5。SGIN lr=1e-5、桥/LoRA lr=8e-5，原评分损失及双向Q-Former结构保持不变；不能把从SSL起训的原5e-5机械等同于已训练专家的微调最优lr。BatchNorm仍固定运行统计，所以梯度累积不等同物理batch16。参数效果需新实验验证。
 - 关于左右用语的已核实纠正：`csv_data/005sketch_stage1_per_defect_train_002.csv` 的273行关键词命中全部来自 `target_text` 同一句“构图比例拿捏得当，画面上下左右的空间分配较为均衡。”，并非273条左侧/右侧缺陷标注。该句左右对称，不能作为禁用水平翻转或必须重映射文本的证据。此前基于字符计数的语义推断错误，不得沿用。用户现已同意恢复原水平翻转，当前使用first_point完整增强；photometric选项保留供旧配置复核。
-- 新协议默认 `RESUME_CHECKPOINT=None`、`EPOCHS=1`，用户已明确授权按新协议在Notebook启动独立1个epoch训练，SGIN继承原完整专家，交互桥与LoRA从基础初始化。原两轮续训必须选 `legacy_epoch12` 并保持原协议；加载器显式补全旧checkpoint缺失的协议默认值，拒绝混改累积/增强/weight decay。最新“行，你继续”已授权恢复翻转、推送/pull及在Notebook启动这次1 epoch；所有训练仍须SwanLab在线。
+- 新协议sgin_aligned_v2第1轮已完成（2026-12-07 02:29），五属性平均QWK=0.8015400031、总分SROCC=0.8996672963、联合=1.7012072994、RMSE=3.8055069447；67次优化器更新。用户最新“行听你的，你继续”授权从该轮last续训，只追加epoch2，保持全部超参数；Notebook累计EPOCHS=2，RESUME_CHECKPOINT指向 `/workspace/runs/description21/sgin_qwen_qformer_full_sgin_aligned_v2_f0_s42_20261206_232148_f6d977/checkpoints/grounded_fold0_20261206_232207/last`。必须保持TRAINING_PROTOCOL=sgin_aligned_v2，不能误换legacy_epoch12或旧实验断点；保留第1轮best，新结果独立记录，继续Notebook同步执行和SwanLab在线。
 
 ## SwanLab 凭据与日志
 
