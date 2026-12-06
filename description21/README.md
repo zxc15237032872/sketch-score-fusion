@@ -50,6 +50,7 @@ Notebook 默认 `SGIN_INIT = "checkpoint"`，恢复 `/workspace/ckpt/_model_tava
 - `Val_SGIN_Initial_Total_MAE/RMSE`：初始化时冻结快照的分数，之后不随训练变化；若选择 SketchSiam 模式，这只是未训练评分头的起点，不能当作第一研究点的已训练基线。
 - `Val_SGIN_Unconditioned_Total_MAE/RMSE`：当前训练后的 SGIN 在没有语言反馈时的分数。
 - `Val_SGIN_RMSE_Improvement`：初始化快照 RMSE 减最终 RMSE，正值表示本次验证更低；正式优劣仍需完整验证、原始切分核对和多次实验。
+- **选 best：`Val_Selection_Score = Val_Avg_Attr_QWK + Val_Image_Total_SROCC`，取最高的 epoch。** 第一项为完整五属性平均 QWK，包含艺术感染力，使用 SGIN 原阈值解码的整数预测。第二项为总分 SROCC。总分 RMSE 只作报告，不决定 best；分数相同保留先出现的 epoch。SwanLab、权重中的 selection 元数据及 Notebook 汇总使用同一规则。
 
 Notebook 用 `EXPERIMENT_PRESET` 选择 `full`、`no_language_feedback`、`no_visual_bridge`、`no_interaction`、`residual_bridge`、`no_patch_relations`、`no_score_to_language_gradient`。初始化、Fold、seed、原评分损失及训练预算在对照中保持一致。按用户当前要求，默认先跑完整 1 个 epoch 观察耗时；两步验证仍独立限制为最多 2 step。运行检查：
 

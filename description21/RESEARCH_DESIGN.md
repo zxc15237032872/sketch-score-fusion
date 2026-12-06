@@ -99,7 +99,7 @@ Notebook 的 `EXPERIMENT_PRESET` 来自 `experiment_presets.py`：
 | `no_patch_relations` | 去除 Patch SAB | 空间关系建模的作用 |
 | `no_score_to_language_gradient` | 评分语言梯度不 replay | 评分监督到语义分支的作用 |
 
-每个实验固定 Fold、seed、初始化、训练轮数、SGIN/LoRA 学习率和选择最佳模型规则。至少完成全部 5 折后报告均值和标准差；可再跨 seed 重复。当前默认以图片级总分 RMSE 选择 best，不预先宣称超过 SGIN。
+每个实验固定 Fold、seed、初始化、训练轮数、SGIN/LoRA 学习率和选择最佳模型规则。至少完成全部 5 折后报告均值和标准差；可再跨 seed 重复。按用户最新确认，best 必须最大化“五属性平均 QWK + 总分 SROCC”（`Val_Selection_Score = Val_Avg_Attr_QWK + Val_Image_Total_SROCC`），两项等权相加。QWK 使用 SGIN 原阈值解码的 1..5 离散评分，包含艺术感染力。属性 SROCC、总分 RMSE 继续报告，不参与选 best，不预先宣称超过 SGIN。
 
 报告总分 SROCC/PLCC/MAE/RMSE、五属性指标、25 Tag 分类的宏/逐类指标。验证同时计算初始化冻结 SGIN、当前无反馈 SGIN、最终交互 SGIN，使用相同图片集合。新增 `Val_SGIN_Ordinal_Attr_*` 直接使用原 SGIN 的阈值解码，便于与第一点的离散属性指标核对；已有 soft 属性回归指标保持单独命名。
 

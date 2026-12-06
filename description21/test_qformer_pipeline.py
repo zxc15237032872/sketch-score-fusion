@@ -179,6 +179,11 @@ class QFormerPipelineTests(unittest.TestCase):
         self.assertAlmostEqual(metrics['Val_Image_Total_RMSE'], metrics['Val_SGIN_Initial_Total_RMSE'])
         self.assertEqual(metrics['Val_SGIN_RMSE_Improvement'], 0)
         self.assertIn('Val_SGIN_Ordinal_Attr_composition_QWK', metrics)
+        from SGIN.tools.metrics_tool import calculate_metrics_attribute
+        reference_qwk = [calculate_metrics_attribute(
+            [row['attributes_ordinal'][i] for row in scores],
+            [row['attributes_gt'][i] for row in scores])['QWK'] for i in range(5)]
+        self.assertAlmostEqual(metrics['Val_Avg_Attr_QWK'], sum(reference_qwk) / 5)
         for record in scores:
             self.assertEqual(record['score_source'], 'sgin.attr_heads+sgin.total_head')
             self.assertAlmostEqual(record['total_pred'], record['initial_sgin_total'])

@@ -7,6 +7,14 @@ description: "Analyzer for training metrics in this sketch scoring project. Defi
 
 本项目有完善的指标体系，分析实验结果时必须按以下规范解读和报告。
 
+## 当前用户确认的主选模规则（优先于下方历史指标名）
+
+最佳 epoch 必须最大化 **五属性平均 QWK + 总分 SROCC**，两项等权相加。当前入口的字段为 `Val_Avg_Attr_QWK + Val_Image_Total_SROCC`，合计记录为 `Val_Selection_Score`；原 SGIN 日志使用 `Val_Avg_Attr_QWK + Val_Total_SROCC`。第二项是总分 SROCC，不能替换为属性 SROCC。总分 SROCC 单独最高、总分 RMSE 最低都不是用户的主选模规则。
+
+QWK 按第一点原生累计阈值解码得到的 1..5 离散预测计算，覆盖艺术感染力、构图、质感、明暗、结构全部五属性；不能只平均四个有描述标签的维度，也不能把 soft 属性预测的四舍五入 QWK 混作原 SGIN 阈值解码 QWK。缺失任一项时显示指标未计算，不回退到其他选模标准。
+
+比较第一点与第二点时先列平均属性 QWK、总分 SROCC及其和，再补充 RMSE/MAE、逐属性与文本指标；按同一折和同一选模规则比较，不能把五折均值直接当单折对照。最新基线核查和用户约束见项目根目录 AGENTS.md 与 description21/REVIEW_REPORT.md。
+
 ## 一、指标分类
 
 ### 1.1 总分指标（核心论文指标）
@@ -18,14 +26,14 @@ description: "Analyzer for training metrics in this sketch scoring project. Defi
 | **MAE** | [0, ∞) | 平均绝对误差，越低越好 |
 | **RMSE** | [0, ∞) | 均方根误差，越低越好 |
 
-三种聚合方式：
+旧版逐 Tag 评分有三种历史聚合方式；当前 SGIN 每张图只输出一组评分，主选模使用顶部联合指标：
 - `row`：逐行（每张图每个 tag 单独算）
-- `image_mean`：同图多 tag 取均值后计算（**默认 checkpoint 选择方式**）
+- `image_mean`：旧版同图多 tag 取均值后计算
 - `image_median`：同图多 tag 取中位数后计算
 
-### 1.2 属性分指标（4 个维度）
+### 1.2 属性分指标（5 个维度）
 
-每个维度独立报告：`构图`、`明暗`、`质感`、`结构`
+每个评分维度独立报告：`艺术感染力`、`构图`、`明暗`、`质感`、`结构`。文字描述和缺陷标签仅有后四个维度。
 
 | 指标 | 说明 |
 |------|------|
@@ -65,6 +73,9 @@ description: "Analyzer for training metrics in this sketch scoring project. Defi
 SwanLab 日志中的完整命名格式：
 
 ```
+Val_Avg_Attr_QWK                                  # 当前：五个原 SGIN 属性头离散 QWK 平均
+Val_Image_Total_SROCC                              # 当前：图片级总分 SROCC
+Val_Selection_Score                               # 当前：前两项相加，越高越好
 Val_ImageMean_Total_{SROCC, PLCC, MAE, RMSE, MSE}    # 默认
 Val_Total_{SROCC, PLCC, MAE, RMSE, MSE}               # 逐行
 Val_Attr_{构图,明暗,质感,结构}_{QWK, SROCC, PLCC, ACC, MSE}
@@ -85,7 +96,7 @@ Val_adv/{pos, neg}_len, Val_adv/{pos, neg}_bert
 | Total RMSE | 4.1337 | ≤ 4.3433 |
 | Total MAE | 3.2039 | ≤ 3.3436 |
 
-**差距原因**：
+以下差异描述对应旧版 Qwen 独立评分路线；当前 SGIN+Q-Former 的差距必须通过同配置对照判断：
 - 可训练参数不同：SGIN 25M 全训 vs 本项目 < 2M LoRA + 冻结 7B
 - 预训练不同：SGIN 素描域自监督 100 epoch vs Qwen2.5-VL 通用权重
 - Epoch 数：SGIN 100 vs 本项目 1（每个 epoch ~3.7 小时）

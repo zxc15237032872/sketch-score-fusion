@@ -21,6 +21,8 @@ import time
 from typing import Mapping
 import uuid
 
+from checkpoint_selection import SELECTION_RULE, best_epoch
+
 
 def _read(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
@@ -172,6 +174,7 @@ def start_training(project_dir: Path, python: str, options: Mapping,
         command = build_command(project_dir, python, effective)
         manifest = run_dir / "run.json"
         record = {"label": label, "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                  "selection_rule": SELECTION_RULE,
                   "project_dir": str(project_dir), "run_dir": str(run_dir),
                   "log": str(run_dir / "train.log"), "python": str(python),
                   "options": {key: str(value) if isinstance(value, Path) else value
@@ -325,10 +328,10 @@ def experiment_rows(runs_root: str | Path) -> list[dict]:
                 continue  # The training process may currently be writing it.
             if isinstance(value, list):
                 history.extend(value)
-        valid = [item for item in history if isinstance(item.get("Val_Image_Total_RMSE"), (int, float))
-                 and item["Val_Image_Total_RMSE"] == item["Val_Image_Total_RMSE"]]
-        if valid:
-            row.update(min(valid, key=lambda item: item["Val_Image_Total_RMSE"]))
+        selected = best_epoch(history)
+        row['selection_rule'] = SELECTION_RULE
+        if selected is not None:
+            row.update(selected)
         rows.append(row)
     return rows
 

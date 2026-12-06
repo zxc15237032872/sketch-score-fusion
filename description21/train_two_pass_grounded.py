@@ -49,6 +49,7 @@ except ImportError:
     get_constant_schedule_with_warmup = None
 
 from grounded_two_pass_framework import GroundedTwoPassCollaborativeFramework
+from checkpoint_selection import QWK_KEY, SCORE_KEY, SELECTION_RULE, selection_score, with_selection_metrics
 from pass1_grounding import GroundingRecord, load_grounding_records
 from sgin_teacher import (
     gather_grounded_two_pass_batch,
@@ -1308,7 +1309,13 @@ def evaluate_epoch(
             metrics[f'{prefix}_ACC'] = float((values[:, i] == truth[:, i]).mean())
             metrics[f'{prefix}_QWK'] = (float(cohen_kappa_score(
                 truth[:, i], values[:, i], labels=[1, 2, 3, 4, 5], weights='quadratic'))
-                if len(np.unique(np.concatenate([truth[:, i], values[:, i]]))) > 1 else float('nan'))
+                if len(np.unique(np.concatenate([truth[:, i], values[:, i]]))) > 1 else 0.0)
+            if not math.isfinite(metrics[f'{prefix}_QWK']):
+                metrics[f'{prefix}_QWK'] = 0.0  # Match the original SGIN metric convention.
+    else:
+        # Explicit qwen_legacy runs use their own rounded attribute predictions.
+        metrics[QWK_KEY] = float(np.mean([metrics[f'Val_Image_Attr_{a}_QWK'] for a in ATTRIBUTE_COLUMNS]))
+    metrics = with_selection_metrics(metrics)
     references = {(str(sample["image_key"]), str(row["tag"])): str(row["target_text"])
                   for sample in getattr(dataloader.dataset, "samples", [])
                   for row in sample["tag_rows"]}
@@ -1352,6 +1359,8 @@ def save_checkpoint(
             "epoch": epoch,
             "metrics": dict(metrics),
             "args": vars(args),
+            "selection": {"rule": SELECTION_RULE, "direction": "maximize",
+                          "score": selection_score(metrics)},
         },
         os.path.join(output_dir, "grounded_two_pass_heads.pt"),
     )
@@ -1360,6 +1369,8 @@ def save_checkpoint(
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict(),
             "epoch": epoch,
+            "selection": {"rule": SELECTION_RULE, "direction": "maximize",
+                          "score": selection_score(metrics)},
         },
         os.path.join(output_dir, "trainer_state.pt"),
     )
@@ -1659,6 +1670,7 @@ def parse_args() -> argparse.Namespace:
         default=os.environ.get("SWANLAB_PROJECT", "two_pass_collaborative"),
     )
     parser.add_argument("--swanlab-name", default=None)
+    parser.set_defaults(selection_metric=SELECTION_RULE)
     return parser.parse_args()
 
 
@@ -1873,7 +1885,8 @@ def main() -> None:
                    "pass1_cache_sha256": sha256_file(args.pass1_cache),
                    "source_sha256": {name: sha256_file(os.path.join(os.path.dirname(__file__), name))
                                      for name in ("grounded_two_pass_framework.py", "research_modules.py",
-                                                  "train_two_pass_grounded.py", "swanlab_tracking.py", "third_party/set_transformer/modules.py",
+                                                  "train_two_pass_grounded.py", "swanlab_tracking.py", "checkpoint_selection.py",
+                                                  "third_party/set_transformer/modules.py",
                                                    "third_party/set_transformer/models.py",
                                                     "sgin_qwen_framework.py", "SGIN/models/sgin_network.py",
                                                     "query_bridges.py", "third_party/lavis_qformer/Qformer.py",
@@ -1884,7 +1897,8 @@ def main() -> None:
         json.dump(tag_pos_records, file, ensure_ascii=False, indent=2)
 
     _init_swanlab(args, run_dir)
-    best_rmse = math.inf
+    best_score = -math.inf
+    best_epoch_number = None
     metrics_history: List[Dict[str, float]] = []
     global_step = 0
     try:
@@ -1935,8 +1949,11 @@ def main() -> None:
                 **val_metrics,
             }
             metrics_history.append(epoch_metrics)
+            current_score = selection_score(val_metrics)
+            selection_label = f'{current_score:.6f}' if current_score is not None else 'unavailable'
             print(
                 f"[Epoch {epoch}] train_loss={train_losses['loss_total']:.4f}; "
+                f"{SCORE_KEY}={selection_label}; "
                 f"Val_Image_Total_RMSE={val_metrics['Val_Image_Total_RMSE']:.4f}; "
                 f"Val_Tag_F1={val_metrics['Val_Tag_F1']:.4f}"
             )
@@ -1958,12 +1975,17 @@ def main() -> None:
                     for record in generations:
                         file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-            current_rmse = val_metrics["Val_Image_Total_RMSE"]
             if not args.no_save:
                 save_checkpoint(os.path.join(run_dir, "last"), model, processor,
                                 optimizer, scheduler, epoch, val_metrics, args)
-            if current_rmse < best_rmse:
-                best_rmse = current_rmse
+            if current_score is not None and current_score > best_score:
+                best_score = current_score
+                best_epoch_number = epoch
+                with open(os.path.join(run_dir, 'best_selection.json'), 'w', encoding='utf-8') as file:
+                    json.dump({'epoch': epoch, 'rule': SELECTION_RULE, 'direction': 'maximize',
+                               'score': best_score, QWK_KEY: val_metrics[QWK_KEY],
+                               'Val_Image_Total_SROCC': val_metrics['Val_Image_Total_SROCC'],
+                               'checkpoint_saved': not args.no_save}, file, ensure_ascii=False, indent=2)
                 if not args.no_save:
                     checkpoint_dir = os.path.join(run_dir, "best")
                     save_checkpoint(
@@ -1979,8 +2001,9 @@ def main() -> None:
                     print(f"[Checkpoint] 新 best 保存至 {checkpoint_dir}")
     finally:
         _finish_swanlab()
+        best_label = f'{best_score:.6f}' if best_epoch_number is not None else 'unavailable'
         print(
-            f"[Done] best Val_Image_Total_RMSE={best_rmse:.4f}; "
+            f"[Done] best {SCORE_KEY}={best_label}; epoch={best_epoch_number}; "
             f"run_dir={run_dir}"
         )
 

@@ -29,8 +29,8 @@ if args.output_dir:
     out = pathlib.Path(args.output_dir) / 'fold0_fake'
     out.mkdir(parents=True, exist_ok=True)
     (out / 'epoch_metrics.json').write_text(json.dumps([
-        {'epoch': 1, 'Val_Image_Total_RMSE': 4.0},
-        {'epoch': 2, 'Val_Image_Total_RMSE': 2.0}]))
+        {'epoch': 1, 'Val_Image_Total_RMSE': 4.0, 'Val_Avg_Attr_QWK': .9, 'Val_Image_Total_SROCC': .85},
+        {'epoch': 2, 'Val_Image_Total_RMSE': 2.0, 'Val_Avg_Attr_QWK': .6, 'Val_Image_Total_SROCC': .95}]))
 raise SystemExit(args.exit_code)
 '''
 
@@ -94,8 +94,9 @@ class ExperimentRunnerTests(unittest.TestCase):
         self.assertEqual(status["exit_code"], 0)
         self.assertIn("中文路径", runner.log_tail(record["manifest"]))
         self.assertEqual(runner.active_run(self.runs)["manifest"], record["manifest"])
-        self.assertEqual(runner.experiment_rows(self.runs)[0]["epoch"], 2)
-        self.assertEqual(runner.experiment_rows(self.runs)[0]["Val_Image_Total_RMSE"], 2.0)
+        self.assertEqual(runner.experiment_rows(self.runs)[0]["epoch"], 1)
+        self.assertEqual(runner.experiment_rows(self.runs)[0]["Val_Image_Total_RMSE"], 4.0)
+        self.assertAlmostEqual(runner.experiment_rows(self.runs)[0]['Val_Selection_Score'], 1.75)
 
     def test_duplicate_launch_is_rejected_and_owned_job_can_stop(self):
         record = self.start(delay=10)
