@@ -29,6 +29,7 @@
 - 用户已提供并要求保存 SwanLab API Key。密钥已保存于本机 Windows 凭据管理器的 Generic 条目 `Codex/SwanLab/sketch-score-fusion`，用户名为 `SWANLAB_API_KEY`，已核对读回结果。此处只记录存储位置，不记录密钥值。
 - 需要 SwanLab 认证时，通过 Windows 凭据 API 读取该条目，仅向认证子进程的环境或标准输入传递；不写入代码、Notebook、Git、通用记忆或命令行参数，不在输出中显示。pywin32 的字符串凭据读回可能是 UTF-16LE 字节，需按实际类型解码。
 - 不要仅因启动 shell 缺少 `SWANLAB_API_KEY` 就再次忽略此安全存储而关闭上传。明确区分“凭据已保存”“认证成功”“指标已上传”，每项都要有实际证据。
+- 服务器已于 2026-12-06 使用现有凭据完成 SDK 标准登录（凭据文件位于代码目录之外），专用 Python 为 `/workspace/.venvs/swanlab-tracking/bin/python`，SwanLab 0.10.6，继承原 PyTorch/PPU 环境。Notebook 优先选用该 Python并复用登录；真实两步训练已确认云端上传完成。0.10 的实验链接使用 `Run.url`，不调用旧版 `get_url()`。
 - 已经以 `--no-swanlab` 启动的训练不会因保存凭据或修改 Notebook 开关而自动上传；需单独处理可恢复的日志，不能声称完整的未保存 step 分项指标能够补回。
 
 ## 当前实现与历史偏差

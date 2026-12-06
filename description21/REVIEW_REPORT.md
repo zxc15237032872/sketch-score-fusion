@@ -54,4 +54,6 @@
 
 正式训练默认在 Notebook 单元同步运行并实时输出，支持中断停止、重复启动拦截、日志与退出状态落盘。所有训练（含两步检查）默认在线 SwanLab；安装或认证失败时不能自行关闭。SDK 初始化使用 online 和 on_online_error=raise，完整标量先写入本地 journal。
 
-本地 14 项启动器/日志恢复测试和原有 29 项模型测试全部通过（共 43 项）。服务器 SwanLab 0.10.6 登录已验证，专用 Python 继承原 PPU 训练依赖。新的两步 Notebook 检查结果另行补记；这些运行方式变更不证明论文性能提升。
+本地 14 项启动器/日志恢复测试和原有 29 项模型测试全部通过（共 43 项）。服务器 SwanLab 0.10.6 登录已验证，专用 Python 继承原 PPU 训练依赖。
+
+服务器已直接在 Jupyter 页面执行 Notebook 初始化、配置、环境/数据检查和登录，然后在第 5 节完成真实 7B 的 2 个训练 step、1 个验证 batch 与有限生成。2026-12-06 16:08:34 正常结束，Notebook 显示 `completed`，SwanLab 明确确认 `Upload complete: 358 records`。本次使用 0.10 的 `Run.url` 属性，修正提交为 `9764249`。结果目录：`/workspace/runs/description21/smoke_checks/sgin_qwen_qformer_full_f0_s42_smoke_20261206_160737_f0dc8b`。云端实验：[Notebook 两步检查](https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/vstxxh4b)。未保存模型，也未重新启动完整 1 epoch；小规模指标仅用于运行验证。
