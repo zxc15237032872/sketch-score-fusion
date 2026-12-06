@@ -8,17 +8,23 @@ import random
 import shutil
 
 from checkpoint_selection import best_epoch, selection_score, with_selection_metrics
+from training_protocol import LEGACY_PROTOCOL_DEFAULTS
 
 
 _MUTABLE_OPTIONS = {
     'epochs', 'output_dir', 'no_swanlab', 'swanlab_project', 'swanlab_name',
     'selection_metric', 'resume_checkpoint', 'check_resume_only', 'eval_checkpoint',
-    'no_save', 'verify_replay',
+    'no_save', 'verify_replay', 'check_training_protocol_only',
 }
 
 
 def validate_resume_options(saved, current):
     """Changing model/data/loss/optimizer settings is a new experiment."""
+    saved = {**LEGACY_PROTOCOL_DEFAULTS, **saved}
+    current = {**LEGACY_PROTOCOL_DEFAULTS, **current}
+    for options in (saved, current):
+        if options['sgin_weight_decay'] is None:
+            options['sgin_weight_decay'] = options.get('weight_decay')
     differences = [key for key, value in saved.items()
                    if key not in _MUTABLE_OPTIONS and current.get(key) != value]
     if differences:

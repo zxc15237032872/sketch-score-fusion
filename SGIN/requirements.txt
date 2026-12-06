@@ -1,0 +1,22 @@
+
+torch==2.5.1
+torchvision==0.20.1
+
+# 基础数学与数据处理
+numpy==1.26.4
+scipy==1.17.1
+pandas==2.3.3
+scikit-learn==1.4.2
+
+# 图像处理与可视化
+opencv-python==4.12.0.88
+pillow==11.0.0
+matplotlib==3.9.2
+seaborn==0.13.2
+
+# 实验记录与工具
+swanlab==0.7.9
+tqdm==4.66.2
+pyyaml==6.0.2
+networkx==3.4.2
+#c

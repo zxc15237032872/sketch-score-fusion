@@ -67,6 +67,24 @@ def build_transform():
     ])
 
 
+def build_training_transform(*, horizontal_flip=False):
+    """Reuse SGIN photometric jitter; keep directional diagnosis labels aligned.
+
+    horizontal_flip=True is reserved for the original score-only reference test.
+    The joint image/text trainer never enables it without remapping descriptions.
+    """
+    from torchvision import transforms
+    steps = [transforms.Resize((224, 224))]
+    if horizontal_flip:
+        steps.append(transforms.RandomHorizontalFlip())
+    steps.extend([
+        transforms.ColorJitter(brightness=0.1, contrast=0.1),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.5], std=[0.5]),
+    ])
+    return transforms.Compose(steps)
+
+
 def load_sgin(sgin_root, checkpoint_path, device):
     sys.path.insert(0, os.path.abspath(sgin_root))
     from models.sgin_network import SGINet  # noqa: E402

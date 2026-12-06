@@ -1,0 +1,61 @@
+{
+  "source": "User supplied first-research-point SGIN directory on 2026-12-06",
+  "reference_files_sha256": {
+    "checkpoints/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "dataloaders/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "dataloaders/data_processor.py": "52b069472aa40bc1c3db70996f570e36c3154f546e1fff14dab7b200fa1e0491",
+    "dataloaders/data_processor_ssl3.py": "364dd1177b845dc4a60c6bab46df07b8fd257a318382f8c7c5c745e3f1a2ded7",
+    "metrics-80qwk-srocc.py": "28f01d7e2cdd4b5178ec14a9a6245225e963ce9bc88a2b41fc511c82565593ef",
+    "models/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "models/model_resnet50_ssl.py": "4c6afb1ad0fd12361c6b0e0eb61bbfd4f05e0296f3bf961b3e89b6439922fadf",
+    "models/resnet_ssl_model.py": "d6b59e2d1177bd6adcd30c2b9f45eb13ff58ab7eb05f47b2421835e2708df221",
+    "models/sgin_network.py": "d5f51420c2f9e2353a79896007a3605b40972d84973cc061b2e4cba7ecbccc0f",
+    "README.md": "b58ab99486c20f8abad739bf725ebd9e5cf69c50b20c21b36897be7bb1998055",
+    "tools/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "tools/metrics_tool.py": "4a89eb44fc18617317f987684835289c2e095b8ecf62be328fae4c41a5781112",
+    "tools/sample_candidates.py": "75f5ead71c0f51aece54cea8b38502b6e69d40f965d6c29375c02271d560fdb0",
+    "tools/visualization_tool.py": "455fcb578a34922691f24de4b7ceb908265084176a9008f65b18a38a873332d0",
+    "train_eval.py": "ba99d3c80ac4469cd2cff0c198696d9a46ffd88ec869ada48abfd2be2581759a",
+    "train_ssl.py": "9f6fcdb61cfdeaa20d14aa2a8a0334a984e2891695fd49a5898b9cfc77c369a8",
+    "requirements.txt": "31c7d52b56a8a4c99610a449164de2a82a99d0933096fe343693419bc733bcfd"
+  },
+  "model_difference": "description21/SGIN/models/sgin_network.py only splits original forward into encode_image and score_nodes; weights and layer definitions unchanged.",
+  "parameters": {
+    "batch_size": 16,
+    "lr_from_ssl": 5e-05,
+    "weight_decay": 2e-05,
+    "seed": 42,
+    "attribute_loss_weight": 1.0,
+    "total_mse_weight": 0.02,
+    "label_smoothing": 0.05
+  },
+  "training_transform": [
+    "Resize(224,224)",
+    "RandomHorizontalFlip()",
+    "ColorJitter(brightness=0.1,contrast=0.1)",
+    "ToTensor()",
+    "Normalize(0.5,0.5)"
+  ],
+  "historical_selection": "Original train_eval saves separate total-SROCC and attribute-SROCC bests; current second-point best follows user correction: average attribute QWK + total SROCC.",
+  "data": "Local dataset_100 sample images/CSV and all checkpoint/log files are not staged.",
+  "sha256_policy": "UTF-8 source bytes with CRLF normalized to LF, so Git Windows/Linux checkouts match",
+  "original_local_bytes_sha256": {
+    "checkpoints/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "dataloaders/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "dataloaders/data_processor.py": "2ce1202fa70ca9f367ecf9079ee122f62f212fa1bac4655acd4f666e284a7172",
+    "dataloaders/data_processor_ssl3.py": "0bb3e9b71350b40bd2ec61b17bd0214046879876843ba040a6fca8f3ac229e1d",
+    "metrics-80qwk-srocc.py": "28f01d7e2cdd4b5178ec14a9a6245225e963ce9bc88a2b41fc511c82565593ef",
+    "models/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "models/model_resnet50_ssl.py": "3a7c65833a99952e6d3f5ce25662a8d059fedad79a9d05d36494d3110a921600",
+    "models/resnet_ssl_model.py": "68b14252114773deb31d15b2cc01b8ae929c5bb63b65377c6c0ce042e53040c9",
+    "models/sgin_network.py": "1ec36acedc60d3d6f91d933082dabd5469fcf138257133165c93c8a8ef8cc7a2",
+    "README.md": "8c017cfb5e6e737565489cd66b991329f0a519a2a8cdf904f2ec35c936bb172d",
+    "tools/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "tools/metrics_tool.py": "aec1771dbd6eb958a6575d18c04cb3685968665e82b5ed9a9321a05901b7f8a4",
+    "tools/sample_candidates.py": "98f1d502279bd857acfabf447c545fa8fcc9887b9fb0f84a861f9061302ea6a4",
+    "tools/visualization_tool.py": "f1b43959fdb5ae76d349973cb0e983a4a9c87b024bd07faa37147670ae82bc79",
+    "train_eval.py": "d9ff6278abb6c9541873536f7e0894c8ac1ddfe6e49414afd820651653a95239",
+    "train_ssl.py": "21e390a80e8df8de755bda0ebe64e5ba237804df66b08712b8116817a2bd3690",
+    "requirements.txt": "31c7d52b56a8a4c99610a449164de2a82a99d0933096fe343693419bc733bcfd"
+  }
+}

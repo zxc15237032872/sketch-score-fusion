@@ -52,6 +52,7 @@ from grounded_two_pass_framework import GroundedTwoPassCollaborativeFramework
 from checkpoint_selection import QWK_KEY, SCORE_KEY, SELECTION_RULE, selection_score, with_selection_metrics
 from training_resume import (capture_training_state, prepare_resume, restore_optimizer_scheduler,
                              restore_training_randomness, seed_resume_outputs)
+from training_protocol import accumulation_groups, optimizer_parameter_groups, optimizer_steps_per_epoch
 from pass1_grounding import GroundingRecord, load_grounding_records
 from sgin_teacher import (
     gather_grounded_two_pass_batch,
@@ -872,7 +873,8 @@ def prepare_model(
                             visual_bridge=not args.disable_visual_bridge,
                             sgin_attr_weight=args.sgin_attr_weight,
                             sgin_total_weight=args.sgin_total_weight,
-                            sgin_label_smoothing=args.sgin_label_smoothing)
+                            sgin_label_smoothing=args.sgin_label_smoothing,
+                            sgin_train_augmentation=getattr(args, 'sgin_train_augmentation', 'none'))
     framework = framework_class(
         **sgin_options,
         vlm_model=base_model,
@@ -934,6 +936,7 @@ def train_epoch(
     step_offset: int,
     step_log_fn: Optional[Callable[[Dict[str, float], int], None]] = None,
     verify_replay: bool = False,
+    gradient_accumulation_steps: int = 1,
 ) -> Tuple[Dict[str, float], int]:
     """
     训练一个 epoch。
@@ -943,6 +946,8 @@ def train_epoch(
     一个 Qwen 微批次图的前提下，图片级评分仍可端到端训练 Dense Patch MIL、
     Soft Prompt 与 Qwen。
     """
+    if gradient_accumulation_steps <= 0:
+        raise ValueError('gradient_accumulation_steps must be positive')
     if tag_micro_batch_size <= 0:
         raise ValueError("tag_micro_batch_size 必须为正整数")
     if score_gradient_mode not in {"replay", "detached"}:
@@ -951,114 +956,57 @@ def train_epoch(
     model.train()
     running_losses: Dict[str, float] = defaultdict(float)
     completed_steps = 0
+    completed_micro_batches = 0
+    images_seen = 0
     autocast_enabled = device.type == "cuda"
-    progress = tqdm(dataloader, desc=f"Train epoch {epoch}", leave=False)
-    for _, batch in enumerate(progress):
-        if max_train_steps > 0 and completed_steps >= max_train_steps:
-            break
-        plan = build_tag_plan(batch)
-        evidence = prepare_image_evidence(
-            plan=plan,
-            pass1_records=pass1_records,
-            teacher_cache=teacher_cache,
-            device=device,
-            model=model,
-        )
-        tags = plan["tags"]
-        image_indices = plan["image_indices"]
-        gt_scores = plan["gt_scores"]
-        gt_total_scores = plan["gt_total_scores"]
-        if (
-            not isinstance(tags, list)
-            or not torch.is_tensor(image_indices)
-            or not torch.is_tensor(gt_scores)
-            or not torch.is_tensor(gt_total_scores)
-        ):
-            raise TypeError("tag plan 缺少训练所需字段")
-        total_tags = len(tags)
-        if total_tags == 0:
-            raise RuntimeError("当前图片 batch 没有 Tag")
-
+    micro_batches = min(len(dataloader), max_train_steps) if max_train_steps > 0 else len(dataloader)
+    progress = tqdm(total=micro_batches, desc=f"Train epoch {epoch}", leave=False)
+    for batches in accumulation_groups(dataloader, gradient_accumulation_steps, max_train_steps):
         optimizer.zero_grad(set_to_none=True)
-        tag_features: List[Tensor] = []
-        replay_slices: List[ReplaySlice] = []
-        batch_components: Dict[str, float] = defaultdict(float)
-        tag_loss_value = 0.0
-        for start in range(0, total_tags, tag_micro_batch_size):
-            stop = min(start + tag_micro_batch_size, total_tags)
-            if score_gradient_mode == "replay":
-                replay_slices.append(
-                    ReplaySlice(start, stop, capture_rng_state(device))
-                )
-            prepared = prepare_tag_microbatch(
+        group_images = sum(len(batch['samples']) for batch in batches)
+        group_losses: Dict[str, float] = defaultdict(float)
+        for batch in batches:
+            image_count = len(batch['samples'])
+            # Normalize by actual images, including an incomplete final group.
+            accumulation_weight = image_count / group_images
+            plan = build_tag_plan(batch)
+            evidence = prepare_image_evidence(
                 plan=plan,
-                evidence=evidence,
-                start=start,
-                stop=stop,
+                pass1_records=pass1_records,
+                teacher_cache=teacher_cache,
                 device=device,
-                tag_pos_weights=tag_pos_weights,
-                train=True,
+                model=model,
             )
-            with torch.autocast(
-                device_type=device.type,
-                dtype=torch.bfloat16,
-                enabled=autocast_enabled,
+            tags = plan["tags"]
+            image_indices = plan["image_indices"]
+            gt_scores = plan["gt_scores"]
+            gt_total_scores = plan["gt_total_scores"]
+            if (
+                not isinstance(tags, list)
+                or not torch.is_tensor(image_indices)
+                or not torch.is_tensor(gt_scores)
+                or not torch.is_tensor(gt_total_scores)
             ):
-                output = forward_grounded_two_pass(
-                    model,
-                    prepared,
-                    train=True,
-                )
-                if output.loss is None:
-                    raise RuntimeError("Tag 微批次没有返回语言/分类损失")
-                micro_weight = (stop - start) / total_tags
-                weighted_tag_loss = output.loss * micro_weight
-            if not torch.isfinite(weighted_tag_loss):
-                raise FloatingPointError(f"Non-finite tag loss: {output.loss_components}")
-            weighted_tag_loss.backward()
-            tag_features.append(output.tag_feature.detach())
-            tag_loss_value += float(weighted_tag_loss.detach().float().item())
-            _add_weighted_components(
-                batch_components,
-                output.loss_components,
-                micro_weight,
-            )
+                raise TypeError("tag plan 缺少训练所需字段")
+            total_tags = len(tags)
+            if total_tags == 0:
+                raise RuntimeError("当前图片 batch 没有 Tag")
 
-        feature_bank = torch.cat(tag_features, dim=0).detach().requires_grad_(True)
-        # [T, D_vl]，只在图片级 loss 图中保留轻量 Tag 表征。
-        with torch.autocast(
-            device_type=device.type,
-            dtype=torch.bfloat16,
-            enabled=autocast_enabled,
-        ):
-            image_loss, image_components, _, _, _ = model.compute_image_score_loss(
-                tag_features=feature_bank,
-                image_indices=image_indices.to(device=device),
-                num_images=len(plan["image_names"]),  # type: ignore[arg-type]
-                gt_scores=gt_scores.to(device=device),
-                gt_total_scores=gt_total_scores.to(device=device),
-                teacher_scores=evidence["sgin_scores"],  # type: ignore[arg-type]
-                score_evidence=evidence,
-            )
-        if not torch.isfinite(image_loss):
-            raise FloatingPointError(f"Non-finite image loss: {image_components}")
-        image_loss.backward()
-        post_image_rng_state = capture_rng_state(device)
-        feature_gradients = feature_bank.grad
-        if feature_gradients is None:
-            raise RuntimeError("图片级评分损失没有产生 Tag feature 梯度")
-
-        if score_gradient_mode == "replay":
-            for replay_slice in replay_slices:
-                restore_rng_state(replay_slice.rng_state, device)
-                # Exact replay requires identical padding, sequence length and
-                # dropout consumption. Keep the training sequence and labels;
-                # only the feature VJP is backpropagated on this second pass.
+            tag_features: List[Tensor] = []
+            replay_slices: List[ReplaySlice] = []
+            batch_components: Dict[str, float] = defaultdict(float)
+            tag_loss_value = 0.0
+            for start in range(0, total_tags, tag_micro_batch_size):
+                stop = min(start + tag_micro_batch_size, total_tags)
+                if score_gradient_mode == "replay":
+                    replay_slices.append(
+                        ReplaySlice(start, stop, capture_rng_state(device))
+                    )
                 prepared = prepare_tag_microbatch(
                     plan=plan,
                     evidence=evidence,
-                    start=replay_slice.start,
-                    stop=replay_slice.stop,
+                    start=start,
+                    stop=stop,
                     device=device,
                     tag_pos_weights=tag_pos_weights,
                     train=True,
@@ -1068,69 +1016,131 @@ def train_epoch(
                     dtype=torch.bfloat16,
                     enabled=autocast_enabled,
                 ):
-                    replay_output = forward_grounded_two_pass(
+                    output = forward_grounded_two_pass(
                         model,
                         prepared,
                         train=True,
                     )
-                    if verify_replay and not torch.allclose(
-                        replay_output.tag_feature.detach().float(),
-                        feature_bank[replay_slice.start:replay_slice.stop].detach().float(),
-                        atol=1e-5, rtol=1e-4,
-                    ):
-                        raise RuntimeError("Replay features differ; cannot propagate an exact score gradient")
-                    feature_gradient = feature_gradients[
-                        replay_slice.start : replay_slice.stop
-                    ].to(dtype=replay_output.tag_feature.dtype)
-                    replay_objective = torch.sum(
-                        replay_output.tag_feature * feature_gradient
+                    if output.loss is None:
+                        raise RuntimeError("Tag 微批次没有返回语言/分类损失")
+                    micro_weight = (stop - start) / total_tags
+                    weighted_tag_loss = output.loss * micro_weight
+                if not torch.isfinite(weighted_tag_loss):
+                    raise FloatingPointError(f"Non-finite tag loss: {output.loss_components}")
+                (weighted_tag_loss * accumulation_weight).backward()
+                tag_features.append(output.tag_feature.detach())
+                tag_loss_value += float(weighted_tag_loss.detach().float().item())
+                _add_weighted_components(
+                    batch_components,
+                    output.loss_components,
+                    micro_weight,
+                )
+
+            feature_bank = torch.cat(tag_features, dim=0).detach().requires_grad_(True)
+            # [T, D_vl]，只在图片级 loss 图中保留轻量 Tag 表征。
+            with torch.autocast(
+                device_type=device.type,
+                dtype=torch.bfloat16,
+                enabled=autocast_enabled,
+            ):
+                image_loss, image_components, _, _, _ = model.compute_image_score_loss(
+                    tag_features=feature_bank,
+                    image_indices=image_indices.to(device=device),
+                    num_images=len(plan["image_names"]),  # type: ignore[arg-type]
+                    gt_scores=gt_scores.to(device=device),
+                    gt_total_scores=gt_total_scores.to(device=device),
+                    teacher_scores=evidence["sgin_scores"],  # type: ignore[arg-type]
+                    score_evidence=evidence,
+                )
+            if not torch.isfinite(image_loss):
+                raise FloatingPointError(f"Non-finite image loss: {image_components}")
+            (image_loss * accumulation_weight).backward()
+            post_image_rng_state = capture_rng_state(device)
+            feature_gradients = feature_bank.grad
+            if feature_gradients is None:
+                raise RuntimeError("图片级评分损失没有产生 Tag feature 梯度")
+
+            if score_gradient_mode == "replay":
+                for replay_slice in replay_slices:
+                    restore_rng_state(replay_slice.rng_state, device)
+                    # Exact replay requires identical padding, sequence length and
+                    # dropout consumption. Keep the training sequence and labels;
+                    # only the feature VJP is backpropagated on this second pass.
+                    prepared = prepare_tag_microbatch(
+                        plan=plan,
+                        evidence=evidence,
+                        start=replay_slice.start,
+                        stop=replay_slice.stop,
+                        device=device,
+                        tag_pos_weights=tag_pos_weights,
+                        train=True,
                     )
-                replay_objective.backward()
-            restore_rng_state(post_image_rng_state, device)
+                    with torch.autocast(
+                        device_type=device.type,
+                        dtype=torch.bfloat16,
+                        enabled=autocast_enabled,
+                    ):
+                        replay_output = forward_grounded_two_pass(
+                            model,
+                            prepared,
+                            train=True,
+                        )
+                        if verify_replay and not torch.allclose(
+                            replay_output.tag_feature.detach().float(),
+                            feature_bank[replay_slice.start:replay_slice.stop].detach().float(),
+                            atol=1e-5, rtol=1e-4,
+                        ):
+                            raise RuntimeError("Replay features differ; cannot propagate an exact score gradient")
+                        feature_gradient = feature_gradients[
+                            replay_slice.start : replay_slice.stop
+                        ].to(dtype=replay_output.tag_feature.dtype)
+                        replay_objective = torch.sum(
+                            replay_output.tag_feature * feature_gradient
+                        )
+                    replay_objective.backward()
+                restore_rng_state(post_image_rng_state, device)
+
+            total_loss_value = tag_loss_value + float(image_loss.detach().float().item())
+            components = {"loss_total": total_loss_value, "loss_tag_stage": tag_loss_value,
+                          **batch_components,
+                          **{name: float(value.detach().float().item())
+                             for name, value in image_components.items()}}
+            for name, value in components.items():
+                running_losses[name] += value * image_count
+                group_losses[name] += value * accumulation_weight
+            completed_micro_batches += 1
+            images_seen += image_count
+            progress.update(1)
+            progress.set_postfix(loss=f"{total_loss_value:.4f}",
+                                 lr=f"{optimizer.param_groups[0]['lr']:.2e}",
+                                 updates=completed_steps, tags=total_tags)
 
         torch.nn.utils.clip_grad_norm_(
             [parameter for parameter in model.parameters() if parameter.requires_grad],
             max_norm=1.0,
             error_if_nonfinite=True,
         )
+        used_learning_rates = [group['lr'] for group in optimizer.param_groups]
         optimizer.step()
         scheduler.step()
         completed_steps += 1
-
-        total_loss_value = tag_loss_value + float(image_loss.detach().float().item())
-        running_losses["loss_total"] += total_loss_value
-        running_losses["loss_tag_stage"] += tag_loss_value
-        for name, value in batch_components.items():
-            running_losses[name] += value
-        for name, value in image_components.items():
-            running_losses[name] += float(value.detach().float().item())
-
-        progress.set_postfix(
-            loss=f"{total_loss_value:.4f}",
-            lr=f"{optimizer.param_groups[0]['lr']:.2e}",
-            tags=total_tags,
-        )
         if step_log_fn is not None:
-            step_log_fn(
-                {
-                    "loss": total_loss_value,
-                    "loss_tag_stage": tag_loss_value,
-                    **batch_components,
-                    **{
-                        name: float(value.detach().float().item())
-                        for name, value in image_components.items()
-                    },
-                    "lr": optimizer.param_groups[0]["lr"],
-                },
-                step_offset + completed_steps,
-            )
-
+            step_metrics = {"loss": group_losses.pop('loss_total'), **group_losses,
+                            "lr": used_learning_rates[0],
+                            "lr_bridge": used_learning_rates[0],
+                            "optimizer_step": step_offset + completed_steps,
+                            "micro_batches": completed_micro_batches,
+                            "images_seen": images_seen, "effective_batch_images": group_images}
+            if len(optimizer.param_groups) > 1:
+                step_metrics['lr_sgin'] = used_learning_rates[1]
+            step_log_fn(step_metrics, step_offset + completed_steps)
+    progress.close()
     if completed_steps == 0:
-        raise RuntimeError("训练 DataLoader 没有产生任何图片 batch")
-    return (
-        {name: value / completed_steps for name, value in running_losses.items()},
-        completed_steps,
-    )
+        raise RuntimeError("Training DataLoader produced no image batches")
+    statistics = {name: value / images_seen for name, value in running_losses.items()}
+    statistics.update(optimizer_steps=float(completed_steps),
+                      micro_batches=float(completed_micro_batches), images_seen=float(images_seen))
+    return statistics, completed_steps
 
 
 @torch.no_grad()
@@ -1552,6 +1562,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ssl-backbone", default="/workspace/ckpt/resnet50_sketch_epoch100.pth",
                         help="仅 --sgin-init sketchsiam 时使用；只初始化骨干，评分头从头训练")
     parser.add_argument("--sgin-lr", type=float, default=1e-5)
+    parser.add_argument('--sgin-weight-decay', type=float, default=None,
+                        help='SGIN 专用 weight decay；None 保持历史实验的共享配置')
+    parser.add_argument('--sgin-train-augmentation', choices=('none', 'photometric'), default='none',
+                        help='photometric 使用原亮度/对比度增强；保留方向以对齐缺陷文字，验证确定性')
+    parser.add_argument('--gradient-accumulation-steps', type=int, default=1,
+                        help='累计图片微批次后更新一次；有效图片 batch=物理 batch×累积次数')
+    parser.add_argument('--check-training-protocol-only', action='store_true',
+                        help='核对数据及有效 batch、更新次数、SGIN 参数后退出，不加载 7B 或训练')
     parser.add_argument("--disable-language-feedback", action="store_true", help="消融：关闭语言到 SGIN 图节点的反馈")
     parser.add_argument("--sgin-feedback-strength", type=float, default=0.1)
     parser.add_argument("--sgin-base-loss-weight", type=float, default=0.2)
@@ -1648,7 +1666,7 @@ def parse_args() -> argparse.Namespace:
         "--max-train-steps",
         type=int,
         default=0,
-        help="每个 epoch 最多图片级 optimizer steps；0 表示完整训练集",
+        help="每个 epoch 最多图片微批次；0 表示完整训练集，累积后优化器步数相应减少",
     )
     parser.add_argument(
         "--max-val-batches",
@@ -1799,7 +1817,25 @@ def main() -> None:
         collate_fn=collate_two_pass_images,
     )
 
-    batches_per_epoch = min(len(train_loader), args.max_train_steps if args.max_train_steps > 0 else len(train_loader))
+    if args.gradient_accumulation_steps < 1:
+        raise ValueError('gradient-accumulation-steps 必须为正整数')
+    if args.sgin_weight_decay is not None and args.sgin_weight_decay < 0:
+        raise ValueError('sgin-weight-decay 不可为负数')
+    batches_per_epoch = optimizer_steps_per_epoch(len(train_loader), args.max_train_steps,
+                                                 args.gradient_accumulation_steps)
+    if args.check_training_protocol_only:
+        print('[ProtocolCheck] ' + json.dumps({'training': False, 'seed': args.seed, 'fold': args.fold,
+              'train_images': len(train_dataset), 'val_images': len(val_dataset),
+              'image_micro_batch': args.batch_size, 'gradient_accumulation_steps': args.gradient_accumulation_steps,
+              'effective_image_batch': args.batch_size * args.gradient_accumulation_steps,
+              'optimizer_steps_per_epoch': batches_per_epoch,
+              'sgin_lr': args.sgin_lr, 'bridge_lr': args.lr,
+              'sgin_weight_decay': args.weight_decay if args.sgin_weight_decay is None else args.sgin_weight_decay,
+              'bridge_weight_decay': args.weight_decay,
+              'sgin_train_augmentation': args.sgin_train_augmentation,
+              'sgin_batchnorm': 'frozen_running_statistics',
+              'selection_rule': SELECTION_RULE}, ensure_ascii=False))
+        return
     resume = prepare_resume(args.resume_checkpoint, args, train_keys, val_keys, batches_per_epoch) if args.resume_checkpoint else None
     if args.check_resume_only:
         print('[ResumeCheck] ' + json.dumps({'checkpoint': str(resume['checkpoint']),
@@ -1840,22 +1876,11 @@ def main() -> None:
     ]
     if not trainable_parameters:
         raise RuntimeError("没有可训练参数；请检查 LoRA 与 Grounded Two-Pass 配置")
-    parameter_groups = trainable_parameters
-    if args.scoring_model == "sgin":
-        sgin_parameters = list(model.sgin.parameters())
-        sgin_ids = {id(parameter) for parameter in sgin_parameters}
-        parameter_groups = [
-            {"params": [p for p in trainable_parameters if id(p) not in sgin_ids], "lr": args.lr},
-            {"params": [p for p in sgin_parameters if p.requires_grad], "lr": args.sgin_lr},
-        ]
+    parameter_groups = optimizer_parameter_groups(model, args)
     optimizer = AdamW(
         parameter_groups,
         lr=args.lr,
         weight_decay=args.weight_decay,
-    )
-    batches_per_epoch = min(
-        len(train_loader),
-        args.max_train_steps if args.max_train_steps > 0 else len(train_loader),
     )
     total_steps = max(1, args.epochs * batches_per_epoch)
     warmup_steps = int(total_steps * args.warmup_ratio)
@@ -1878,10 +1903,18 @@ def main() -> None:
     if resume is not None:
         restore_optimizer_scheduler(resume, optimizer, scheduler, model)
     print(
-        f"[Schedule] type={args.scheduler_type}, image_steps={total_steps}, "
+        f"[Schedule] type={args.scheduler_type}, optimizer_steps={total_steps}, "
         f"warmup_steps={warmup_steps}, trainable_params="
         f"{sum(parameter.numel() for parameter in trainable_parameters):,}"
     )
+    print('[Protocol] ' + json.dumps({'image_micro_batch': args.batch_size,
+          'gradient_accumulation_steps': args.gradient_accumulation_steps,
+          'effective_image_batch': args.batch_size * args.gradient_accumulation_steps,
+          'optimizer_steps_per_epoch': batches_per_epoch,
+          'sgin_batchnorm': 'frozen_running_statistics',
+          'sgin_train_augmentation': args.sgin_train_augmentation,
+          'optimizer_groups': [{'lr': group['lr'], 'weight_decay': group['weight_decay']}
+                               for group in optimizer.param_groups]}, ensure_ascii=False))
 
     run_dir = os.path.join(
         args.output_dir,
@@ -1907,7 +1940,7 @@ def main() -> None:
                    "pass1_cache_sha256": sha256_file(args.pass1_cache),
                    "source_sha256": {name: sha256_file(os.path.join(os.path.dirname(__file__), name))
                                      for name in ("grounded_two_pass_framework.py", "research_modules.py",
-                                                  "train_two_pass_grounded.py", "swanlab_tracking.py", "checkpoint_selection.py", "training_resume.py",
+                                                  "train_two_pass_grounded.py", "swanlab_tracking.py", "checkpoint_selection.py", "training_resume.py", "training_protocol.py",
                                                   "third_party/set_transformer/modules.py",
                                                    "third_party/set_transformer/models.py",
                                                     "sgin_qwen_framework.py", "SGIN/models/sgin_network.py",
@@ -1963,6 +1996,7 @@ def main() -> None:
                 score_gradient_mode=args.score_gradient_mode,
                 step_offset=global_step,
                 verify_replay=args.verify_replay,
+                gradient_accumulation_steps=args.gradient_accumulation_steps,
                 step_log_fn=(
                     lambda metrics, step: _log_to_swanlab(
                         metrics,

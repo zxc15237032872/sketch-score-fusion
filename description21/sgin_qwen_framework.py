@@ -15,7 +15,7 @@ import torch
 from torch import nn
 
 from grounded_two_pass_framework import GroundedTwoPassCollaborativeFramework
-from sgin_teacher import ATTR_ORDER, build_transform, normalize_image_key
+from sgin_teacher import ATTR_ORDER, build_transform, build_training_transform, normalize_image_key
 from query_bridges import QFormerGraphFeedback, QFormerVisualPrompt, original_sgin_objective
 
 
@@ -50,7 +50,7 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
                  interaction_mode='qformer', qformer_hidden_dim=256, qformer_layers=12,
                  qformer_heads=8, qformer_cross_attention_freq=2, qformer_dropout=.1,
                  visual_bridge=True, sgin_attr_weight=1., sgin_total_weight=.02,
-                 sgin_label_smoothing=.05, **kwargs):
+                 sgin_label_smoothing=.05, sgin_train_augmentation='none', **kwargs):
         super().__init__(**kwargs)
         # No independently fitted score head on Qwen hidden states.
         del self.score_head, self.total_score_head
@@ -86,6 +86,10 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
         self.image_index = {normalize_image_key(p.name): p for p in self.image_dir.iterdir()
                             if p.is_file() and p.suffix.lower() in ('.jpg', '.jpeg', '.png', '.bmp', '.webp')}
         self.image_transform = build_transform()
+        if sgin_train_augmentation not in ('none', 'photometric'):
+            raise ValueError('Unknown SGIN training augmentation')
+        self.sgin_train_augmentation = sgin_train_augmentation
+        self.training_image_transform = build_training_transform()
         self.train(self.training)
 
     def train(self, mode=True):
@@ -106,12 +110,15 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
 
     def prepare_sgin_evidence(self, image_names, device):
         images = []
+        transform = (self.training_image_transform
+                     if self.training and self.sgin_train_augmentation == 'photometric'
+                     else self.image_transform)
         for name in image_names:
             path = self.image_index.get(normalize_image_key(name))
             if path is None:
                 raise FileNotFoundError(f"SGIN image missing: {name}")
             with Image.open(path) as image:
-                images.append(self.image_transform(image.convert('L')))
+                images.append(transform(image.convert('L')))
         images = torch.stack(images).to(device)
         f4, nodes = self.sgin.encode_image(images)
         base_attrs, base_total, base_logits = self.decode_scores(*self.sgin.score_nodes(nodes))

@@ -8,11 +8,30 @@
 
 ## 在 Jupyter Notebook 中运行
 
-打开 `run_experiments.ipynb`，依次执行初始化、配置、环境/数据检查、SwanLab 登录、两步检查，再运行第 6 节“正式训练”。正式训练直接显示在该单元下方，单元保持 `[*]`，直到训练、验证和模型保存完成；点击“中断内核”可停止本次训练。默认不再启动独立后台任务。
+打开 `run_experiments.ipynb`，依次执行初始化、配置、环境/数据检查、SwanLab 登录、训练协议只读核对（可选两步训练），再运行第 6 节“正式训练”。正式训练直接显示在该单元下方，单元保持 `[*]`，直到训练、验证和模型保存完成；点击“中断内核”可停止本次训练。默认不再启动独立后台任务。
 
-服务器脚本位于 `/workspace/description21/train_two_pass.py`，Notebook 位于 `/workspace/description21/run_experiments.ipynb`；结果位于 `/workspace/runs/description21/`。当前 `EPOCHS=2` 表示累计目标，`RESUME_CHECKPOINT` 已填写原第1轮 last，因此只追加第2轮，沿用相同 seed42/Fold0 和超参数。
+服务器脚本位于 `/workspace/description21/train_two_pass.py`，Notebook 位于 `/workspace/description21/run_experiments.ipynb`；结果位于 `/workspace/runs/description21/`。当前默认 `TRAINING_PROTOCOL="sgin_aligned_v1"`、`EPOCHS=1`、`RESUME_CHECKPOINT=None`：从原完整SGIN初始化一个独立实验，尚未启动训练。历史两轮的结果和权重保留。
 
 所有训练（含两步检查）均启用在线 SwanLab，初始化失败时明确报错。已登录的服务器自动复用凭据；密钥不进入 Notebook、命令行或 Git。SDK 要求 `swanlab>=0.10.4,<0.11`。每次运行输出 SwanLab 链接，同时把完整标量先写入本地 `metric_events.jsonl`，便于排查上传问题。SDK 单独安装在服务器 `/workspace/.venvs/swanlab-tracking` 时，Notebook 优先使用该 Python；它继承服务器现有训练依赖。
+
+## 对照用户新提供SGIN后的训练参数修正
+
+根目录 `SGIN/` 原样保留用户提供的第一研究点源码；来源、原参数和逐文件哈希见 [SGIN_REFERENCE.json](SGIN_REFERENCE.json)。该网络与项目内SGIN只有前向接口拆分差异，未发现评分层被替换。参考源码的独立expert/student选轮记录保留，当前第二点仍按用户指定的五属性平均QWK＋总分SROCC选best。
+
+| 配置 | 历史两轮 `legacy_epoch12` | 当前Notebook `sgin_aligned_v1` |
+|---|---|---|
+| 物理图片batch / 累积 | 1 / 1 | 1 / 16 |
+| 每轮优化器更新（1071张图） | 1071 | 67（最后一组15张） |
+| SGIN训练增强 | 无 | 原亮度/对比度增强；保留方向 |
+| SGIN weight decay | 0.01 | 2e-5，与参考相同 |
+| SGIN / 桥学习率 | 1e-5 / 8e-5 | 1e-5 / 8e-5，分别记录 |
+| 原评分损失 / 双向Q-Former | 原实现 | 保持不变 |
+
+每张图仍只计算一次评分监督；每组按真实图片数平均梯度，最后不足16张时不按16错误缩小。裁剪、优化器和调度器仅在累积完成后各执行一次。SGIN与全部Tag使用同一次亮度/对比度增强，验证不增强。原水平翻转不直接照搬：当前273行标注含左右用语，未重映射文字方位前保持原图方向。SGIN BatchNorm运行统计继续冻结，**累积16并不等价于原物理batch16的BatchNorm行为**。
+
+本次从已训练完整专家继续微调，所以保留SGIN lr=1e-5，没有照搬参考从SSL起训的5e-5；当前constant调度也不是参考的cosine。参数修正不保证超过第一点，需要后续实验验证。新配置改变了优化协议，不能接作旧epoch3；程序会拒绝该混用。若继续旧两轮，选择 `legacy_epoch12`、填写原last路径并增加累计EPOCHS。
+
+第5节默认 `RUN_TRAINING_SMOKE=False` 只打印有效batch、两组参数和更新次数，不训练。正式训练仍在第6节同步运行并使用SwanLab。两步检查打开时临时设置累积1，确保恰好两次优化器更新。
 
 ## 当前默认架构：SGIN 最终评分 + Qwen 缺陷描述
 
@@ -52,10 +71,10 @@ Notebook 默认 `SGIN_INIT = "checkpoint"`，恢复 `/workspace/ckpt/_model_tava
 - `Val_SGIN_RMSE_Improvement`：初始化快照 RMSE 减最终 RMSE，正值表示本次验证更低；正式优劣仍需完整验证、原始切分核对和多次实验。
 - **选 best：`Val_Selection_Score = Val_Avg_Attr_QWK + Val_Image_Total_SROCC`，取最高的 epoch。** 第一项为完整五属性平均 QWK，包含艺术感染力，使用 SGIN 原阈值解码的整数预测。第二项为总分 SROCC。总分 RMSE 只作报告，不决定 best；分数相同保留先出现的 epoch。SwanLab、权重中的 selection 元数据及 Notebook 汇总使用同一规则。
 
-Notebook 用 `EXPERIMENT_PRESET` 选择 `full`、`no_language_feedback`、`no_visual_bridge`、`no_interaction`、`residual_bridge`、`no_patch_relations`、`no_score_to_language_gradient`。初始化、Fold、seed、原评分损失及训练预算在对照中保持一致。第1轮计时实验已完成，当前配置从该轮 last 续训至累计第2轮；未选择续训时，两步验证仍独立限制为最多2 step。运行检查：
+Notebook 用 `EXPERIMENT_PRESET` 选择 `full`、`no_language_feedback`、`no_visual_bridge`、`no_interaction`、`residual_bridge`、`no_patch_relations`、`no_score_to_language_gradient`。初始化、Fold、seed、原评分损失及训练预算在对照中保持一致。历史第1/2轮均已完成，best为第1轮。新协议默认只读核对；显式设置 `RUN_TRAINING_SMOKE=True` 才运行真实两步训练检查。运行检查：
 
 ```bash
-python -m unittest test_qformer_pipeline test_sgin_qwen test_research_pipeline -v
+python -m unittest test_training_protocol test_training_resume test_qformer_pipeline test_sgin_qwen test_research_pipeline -v
 python train_two_pass.py --check-data-only
 python train_two_pass.py --small --small-n 10 --max-train-steps 2 --max-val-batches 1 --gen-eval-batches 1 --tag-micro-batch-size 2 --verify-replay --no-save
 ```
