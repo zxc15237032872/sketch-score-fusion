@@ -31,7 +31,7 @@ class SwanLabTracker:
             config=vars(args), mode='online', on_online_error='raise',
             settings=swanlab.Settings(interactive=False), logdir=str(self.root / 'swanlog'),
         )
-        self.state.update(mode='online', url=self.run.get_url(), state='running')
+        self.state.update(mode='online', url=self.run.url, state='running')
         self._save_status()
         print('[SwanLab] ' + self.state['url'], flush=True)
 
