@@ -29,6 +29,8 @@
 
 修正后的默认入口仍为 `train_two_pass.py`，但默认 `--scoring-model sgin` 组装 `sgin_qwen_framework.py` 的 `SGINQwenCollaborativeFramework`（架构标识 `sgin_qwen_interaction_v1`）。SGIN 实时读取原图、计算骨干和图节点；Qwen 负责文字；集合聚合后的语言证据通过有界、零初始化反馈修改 SGIN 图节点；最后调用原 SGIN `attr_heads` 和 `total_head`。图片级评分损失更新实时 SGIN，微批次文本使用 detached 视觉证据、评分语言梯度通过 replay 回传。SGIN BatchNorm 使用固定统计量，以支持图片 batch=1。
 
+最终 SGIN 原生评分头使用 FP32，即使 Qwen 和聚合路径开启 BF16 autocast。约 80 分处的 BF16 间隔为 0.5，不能让评分混合精度造成这种量化。
+
 Notebook 默认恢复服务器已有的完整 Fold 0 SGIN checkpoint，保留已训练评分头；`SGIN_INIT = "sketchsiam"` 才使用 `resnet50_sketch_epoch100.pth` 初始化骨干并从头训练其余部分。初始化模型另存冻结快照用于相同验证图片的分数对照。该 checkpoint 的原始训练切分仍须核对；两步测试不能证明评分优于第一研究点。
 
 旧路径必须显式 `--scoring-model qwen_legacy` 启用。新 checkpoint 有不同架构标识，不允许把旧 Qwen 评分头直接混入当前 SGIN 最终评分模型。

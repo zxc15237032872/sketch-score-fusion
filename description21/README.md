@@ -22,7 +22,7 @@
                               最终五属性分和总分
 ```
 
-语言反馈只修改评分头之前的图节点，没有独立 Qwen 评分头或分数相加路由。反馈投影零初始化，使起点保持同一 SGIN 的输出；反馈幅度按节点尺度限制为 0.1。评分损失每张图只计算一次，反向更新 SGIN，图片级语言梯度使用 replay 回传。文本分支使用实时 SGIN 证据的 detached 副本，避免多次微批次反向重复消耗 SGIN 计算图。SGIN 的 BatchNorm 固定已有统计量以支持图片 batch=1，参数仍参与评分训练。
+语言反馈只修改评分头之前的图节点，没有独立 Qwen 评分头或分数相加路由。反馈投影零初始化，使起点保持同一 SGIN 的输出；反馈幅度按节点尺度限制为 0.1。评分损失每张图只计算一次，反向更新 SGIN，图片级语言梯度使用 replay 回传。文本分支使用实时 SGIN 证据的 detached 副本，避免多次微批次反向重复消耗 SGIN 计算图。SGIN 的 BatchNorm 固定已有统计量以支持图片 batch=1，参数仍参与评分训练。最终原生评分头固定为 FP32，避免 BF16 在约 80 分处仅有 0.5 分间隔的量化影响。
 
 Notebook 默认 `SGIN_INIT = "checkpoint"`，恢复 `/workspace/ckpt/_model_tavar_geye37_nossl_Fold020260308_133317_best_expert.pth` 的完整骨干、图网络和评分头，SGIN 学习率为 `1e-5`。这次不直接加载 `epoch100` 骨干。若要从 SketchSiam 骨干重新训练，显式选 `SGIN_INIT = "sketchsiam"` / `--sgin-init sketchsiam`，使用 `/workspace/ckpt/resnet50_sketch_epoch100.pth`；该模式下图网络和评分头从头训练。非零 Fold 的完整 checkpoint 必须来自对应 Fold。
 

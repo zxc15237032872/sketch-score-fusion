@@ -114,7 +114,10 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
             # Preserve a zero language VJP for the replay/ablation interface.
             nodes = nodes + image_features.sum() * 0.0
             delta = torch.zeros_like(nodes)
-        attrs, total, logits = self.decode_scores(*self.sgin.score_nodes(nodes))
+        # BF16 has 0.5-point spacing around a total score of 80. Keep the native
+        # score heads in FP32 even when the Qwen/aggregation path uses autocast.
+        with torch.autocast(device_type=nodes.device.type, enabled=False):
+            attrs, total, logits = self.decode_scores(*self.sgin.score_nodes(nodes.float()))
         return attrs, total, logits, delta
 
     def predict_image_scores(self, image_features, score_evidence=None):

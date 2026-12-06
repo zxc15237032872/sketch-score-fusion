@@ -100,6 +100,17 @@ class SGINQwenTests(unittest.TestCase):
         self.assertFalse(evidence['f4'].requires_grad)
         self.assertTrue(evidence['score_nodes'].requires_grad)
 
+    def test_native_score_heads_remain_fp32_under_bfloat16_autocast(self):
+        model = self.model().eval()
+        evidence = model.prepare_sgin_evidence(['image0.png'], torch.device('cpu'))
+        with torch.no_grad():
+            model.sgin.total_head.weight.zero_()
+            model.sgin.total_head.bias.fill_(80.12345)
+        with torch.autocast(device_type='cpu', dtype=torch.bfloat16):
+            _, total = model.predict_image_scores(torch.randn(1, 6, 12), evidence)
+        self.assertEqual(total.dtype, torch.float32)
+        self.assertAlmostEqual(total.item(), 80.12345, places=4)
+
     def test_slot_mapping_and_bounded_feedback(self):
         feedback = LanguageGraphFeedback(12, 8)
         nn.init.normal_(feedback.projection[-1].weight)
