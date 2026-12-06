@@ -21,6 +21,13 @@
 - 实际训练验证必须检查最终输出张量来自哪个模块、评分损失是否更新相应评分分支。仅两步训练无报错，不足以证明架构符合用户目标或优于基线。
 - 用户当前要求先跑完整 1 epoch 观察耗时，Notebook 保持 `EPOCHS=1`；后续增加轮数时遵循用户新指示。完整一轮包含训练、验证和模型保存，不能用两步冒烟时间冒充整轮耗时。
 
+## SwanLab 凭据与日志
+
+- 用户已提供并要求保存 SwanLab API Key。密钥已保存于本机 Windows 凭据管理器的 Generic 条目 `Codex/SwanLab/sketch-score-fusion`，用户名为 `SWANLAB_API_KEY`，已核对读回结果。此处只记录存储位置，不记录密钥值。
+- 需要 SwanLab 认证时，通过 Windows 凭据 API 读取该条目，仅向认证子进程的环境或标准输入传递；不写入代码、Notebook、Git、通用记忆或命令行参数，不在输出中显示。pywin32 的字符串凭据读回可能是 UTF-16LE 字节，需按实际类型解码。
+- 不要仅因启动 shell 缺少 `SWANLAB_API_KEY` 就再次忽略此安全存储而关闭上传。明确区分“凭据已保存”“认证成功”“指标已上传”，每项都要有实际证据。
+- 已经以 `--no-swanlab` 启动的训练不会因保存凭据或修改 Notebook 开关而自动上传；需单独处理可恢复的日志，不能声称完整的未保存 step 分项指标能够补回。
+
 ## 当前实现与历史偏差
 
 本轮用户进一步要求按论文及作者 GitHub 完整代码改造，不接受把原方法缩成简化 attention/MLP 后冒称复现。当前默认已升级为 `sgin_qwen_qformer_v2`，使用 `third_party/lavis_qformer/Qformer.py` 的完整作者 BertModel/Encoder/Layer 构建两向查询桥；来源、许可证和 SHA256 见该目录 `UPSTREAM.json`。唯一原文件适配是 Transformers 工具函数导入位置，测试逆向核对原源码哈希。
