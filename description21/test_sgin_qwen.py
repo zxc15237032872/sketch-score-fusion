@@ -58,6 +58,7 @@ class SGINQwenTests(unittest.TestCase):
             Image.new('L', (24, 24), color=30 + 100 * index).save(self.root / f'image{index}.png')
 
     def model(self, **options):
+        options.setdefault('interaction_mode', 'residual')
         return SGINQwenCollaborativeFramework(
             sgin_model=SmallSGIN(), image_dir=self.root, vlm_model=options.pop('vlm_model', CausalVLM()),
             tokenizer=DummyTokenizer(), d_sgin=8, d_vl=options.pop('d_vl', 12), d_f4=16,
@@ -190,7 +191,8 @@ class SGINQwenTests(unittest.TestCase):
         vlm = get_peft_model(Qwen2_5_VLForConditionalGeneration(config), LoraConfig(
             r=2, lora_alpha=4, target_modules=['q_proj', 'v_proj'], task_type='CAUSAL_LM'))
         vlm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
-        model = self.model(vlm_model=vlm, d_vl=32)
+        model = self.model(vlm_model=vlm, d_vl=32, interaction_mode='qformer',
+                           qformer_hidden_dim=32, qformer_layers=2, qformer_heads=4)
         evidence = model.prepare_sgin_evidence(['image0.png'], torch.device('cpu'))
         output = model.forward_pass2(
             T1_text=['summary'], tag_query=['tag'], secondary_prompt=['question'],
@@ -207,7 +209,9 @@ class SGINQwenTests(unittest.TestCase):
                        adapter_hidden_dim=16, num_prefix_tokens=2, patch_context='set_transformer',
                        tag_aggregator='set_transformer', set_hidden_dim=16, set_num_heads=4,
                        set_num_inds=4, scoring_model='sgin', disable_language_feedback=False,
-                       sgin_feedback_strength=.1)
+                       sgin_feedback_strength=.1, interaction_mode='qformer', qformer_hidden_dim=32,
+                       qformer_layers=2, qformer_heads=4, qformer_cross_attention_freq=2,
+                       qformer_dropout=.1, disable_visual_bridge=False)
         args = SimpleNamespace(**options)
         optimizer = torch.optim.SGD(model.parameters(), lr=.001)
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda _: 1.)

@@ -1,9 +1,9 @@
 """
-稠密 Patch MIL Two-Pass Collaborative Framework 的正式训练入口。
+SGIN 最终评分、Qwen 缺陷描述与完整 Q-Former 双向交互的训练入口。
 
 训练单位是“图片”，而非独立 Tag 行：
   - 每张图的 25 个 Tag 先分别完成文字诊断、稠密 Patch 局部证据路由和 Tag BCE；
-  - 25 个无答案泄漏的 Tag 表征再聚合为一个图片表征；
+  - SGIN 原图节点通过作者 Q-Former 查询同图全部 Tag 的无答案上下文表征；
   - 五属性分与总分只在图片级计算一次，避免同一全局标签被复制 25 次。
 
 Pass 1 缓存兼容：
@@ -591,9 +591,10 @@ def calculate_validation_metrics(
         )
         rounded = np.rint(pred_scores[:, index]).clip(1, 5)
         prefix = f"Val_Image_Attr_{attribute_name}"
-        metrics[f"{prefix}_QWK"] = float(cohen_kappa_score(
-            gt_scores[:, index].round(), rounded, labels=[1, 2, 3, 4, 5], weights="quadratic",
-        ))
+        truth = gt_scores[:, index].round()
+        metrics[f"{prefix}_QWK"] = (float(cohen_kappa_score(
+            truth, rounded, labels=[1, 2, 3, 4, 5], weights="quadratic",
+        )) if len(np.unique(np.concatenate([truth, rounded]))) > 1 else float('nan'))
         metrics[f"{prefix}_ACC"] = float((np.abs(pred_scores[:, index] - gt_scores[:, index]) <= .5).mean())
     metrics.update(
         _regression_metrics(pred_totals, gt_totals, prefix="Val_Image_Total")
@@ -859,7 +860,16 @@ def prepare_model(
         sgin_options = dict(sgin_model=load_live_sgin(args), image_dir=args.img_dir,
                             language_feedback=not args.disable_language_feedback,
                             feedback_strength=args.sgin_feedback_strength,
-                            baseline_loss_weight=args.sgin_base_loss_weight)
+                            baseline_loss_weight=args.sgin_base_loss_weight,
+                            interaction_mode=args.interaction_mode,
+                            qformer_hidden_dim=args.qformer_hidden_dim,
+                            qformer_layers=args.qformer_layers, qformer_heads=args.qformer_heads,
+                            qformer_cross_attention_freq=args.qformer_cross_attention_freq,
+                            qformer_dropout=args.qformer_dropout,
+                            visual_bridge=not args.disable_visual_bridge,
+                            sgin_attr_weight=args.sgin_attr_weight,
+                            sgin_total_weight=args.sgin_total_weight,
+                            sgin_label_smoothing=args.sgin_label_smoothing)
     framework = framework_class(
         **sgin_options,
         vlm_model=base_model,
@@ -1131,6 +1141,7 @@ def evaluate_epoch(
     max_val_batches: int,
     gen_eval_batches: int,
     max_new_tokens: int,
+    prediction_records: Optional[List[Dict]] = None,
 ) -> Tuple[Dict[str, float], List[Dict[str, str]]]:
     """评估图片级评分和 Tag 级诊断；生成仅覆盖有限个 Tag 微批次。"""
     if tag_micro_batch_size <= 0:
@@ -1140,6 +1151,7 @@ def evaluate_epoch(
     pred_scores, gt_scores = [], []
     pred_totals, gt_totals = [], []
     initial_totals, unconditioned_totals = [], []
+    initial_attributes, unconditioned_attributes, ordinal_attributes = [], [], []
     tag_logits, tag_targets = [], []
     all_tag_names: List[str] = []
     generations: List[Dict[str, str]] = []
@@ -1186,7 +1198,7 @@ def evaluate_epoch(
                 tag_pos_weights=None,
                 train=False,
             )
-            should_generate = generated_microbatches < gen_eval_batches
+            should_generate = gen_eval_batches < 0 or generated_microbatches < gen_eval_batches
             with torch.autocast(
                 device_type=device.type,
                 dtype=torch.bfloat16,
@@ -1231,11 +1243,33 @@ def evaluate_epoch(
                 tag_features=all_tag_features,
                 image_indices=image_indices.to(device=device),
                 num_images=len(image_keys),
+                score_evidence=evidence,
             )
-            score_batch, total_batch = model.predict_image_scores(image_features, score_evidence=evidence)
+            if hasattr(model, 'predict_image_outputs'):
+                score_output = model.predict_image_outputs(image_features, score_evidence=evidence)
+                score_batch, total_batch = score_output['attributes'], score_output['total']
+                ordinal_attributes.append(score_output['ordinal_attributes'].cpu().numpy())
+            else:
+                score_output = None
+                score_batch, total_batch = model.predict_image_scores(image_features, score_evidence=evidence)
         if "initial_total" in evidence:
             initial_totals.append(evidence["initial_total"].float().cpu().numpy())
             unconditioned_totals.append(evidence["base_total"].float().cpu().numpy())
+            initial_attributes.append(evidence['initial_attrs'].float().cpu().numpy())
+            unconditioned_attributes.append(evidence['base_attrs'].float().cpu().numpy())
+        if prediction_records is not None:
+            for i, key in enumerate(image_keys):
+                record = {'image_key': str(key), 'total_gt': float(gt_total_batch[i]),
+                          'total_pred': float(total_batch[i]), 'attributes_gt': gt_score_batch[i].tolist(),
+                          'attributes_pred': score_batch[i].float().cpu().tolist()}
+                if score_output is not None:
+                    record.update(score_source=model.score_source,
+                                  attributes_ordinal=score_output['ordinal_attributes'][i].cpu().tolist(),
+                                  feedback_norm=float(score_output['feedback_norm'][i]))
+                if 'initial_total' in evidence:
+                    record.update(initial_sgin_total=float(evidence['initial_total'][i]),
+                                  unconditioned_sgin_total=float(evidence['base_total'][i]))
+                prediction_records.append(record)
         pred_scores.append(score_batch.float().cpu().numpy())
         pred_totals.append(total_batch.float().cpu().numpy())
         gt_scores.append(gt_score_batch.float().cpu().numpy())
@@ -1258,10 +1292,23 @@ def evaluate_epoch(
         target = np.concatenate(gt_totals)
         for label, predictions in (("Initial", initial_totals), ("Unconditioned", unconditioned_totals)):
             values = np.concatenate(predictions)
-            metrics[f"Val_SGIN_{label}_Total_MAE"] = float(np.abs(values - target).mean())
-            metrics[f"Val_SGIN_{label}_Total_RMSE"] = float(np.sqrt(np.square(values - target).mean()))
+            metrics.update(_regression_metrics(values, target, f'Val_SGIN_{label}_Total'))
+        for label, predictions in (('Initial', initial_attributes), ('Unconditioned', unconditioned_attributes)):
+            values = np.concatenate(predictions)
+            truth = np.concatenate(gt_scores)
+            for i, attribute in enumerate(ATTRIBUTE_COLUMNS):
+                metrics.update(_regression_metrics(values[:, i], truth[:, i],
+                                                    f'Val_SGIN_{label}_Attr_{attribute}'))
         metrics["Val_SGIN_RMSE_Improvement"] = (metrics["Val_SGIN_Initial_Total_RMSE"]
                                                - metrics["Val_Image_Total_RMSE"])
+    if ordinal_attributes:
+        values, truth = np.concatenate(ordinal_attributes), np.concatenate(gt_scores).astype(np.int64)
+        for i, attribute in enumerate(ATTRIBUTE_COLUMNS):
+            prefix = f'Val_SGIN_Ordinal_Attr_{attribute}'
+            metrics[f'{prefix}_ACC'] = float((values[:, i] == truth[:, i]).mean())
+            metrics[f'{prefix}_QWK'] = (float(cohen_kappa_score(
+                truth[:, i], values[:, i], labels=[1, 2, 3, 4, 5], weights='quadratic'))
+                if len(np.unique(np.concatenate([truth[:, i], values[:, i]]))) > 1 else float('nan'))
     references = {(str(sample["image_key"]), str(row["tag"])): str(row["target_text"])
                   for sample in getattr(dataloader.dataset, "samples", [])
                   for row in sample["tag_rows"]}
@@ -1274,6 +1321,7 @@ def evaluate_epoch(
     if text_scores:
         metrics["Val_Text_Char_ROUGE_L_F1"] = float(np.mean(text_scores))
         metrics["Val_Text_Samples"] = float(len(text_scores))
+        metrics['Val_Text_Coverage'] = float(len(text_scores) / len(np.concatenate(tag_targets)))
     model.train(was_training)
     return metrics, generations
 
@@ -1329,7 +1377,9 @@ def load_checkpoint_for_evaluation(model, checkpoint_dir: str, args) -> None:
                      "adapter_hidden_dim", "num_prefix_tokens", "patch_context",
                      "tag_aggregator", "set_hidden_dim", "set_num_heads", "set_num_inds")
     if getattr(model, "score_source", None):
-        shape_options += ("scoring_model", "disable_language_feedback", "sgin_feedback_strength")
+        shape_options += ("scoring_model", "disable_language_feedback", "sgin_feedback_strength",
+                          "interaction_mode", "qformer_hidden_dim", "qformer_layers", "qformer_heads",
+                          "qformer_cross_attention_freq", "qformer_dropout", "disable_visual_bridge")
     for key in shape_options:
         if saved.get("args", {}).get(key) != getattr(args, key):
             raise ValueError(f"Evaluation option --{key.replace('_', '-')} differs from checkpoint")
@@ -1489,7 +1539,7 @@ def _export_teacher_cache_if_missing(args: argparse.Namespace) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="训练空间 Grounded Two-Pass Small-Teaches-Large 模型"
+        description="训练 SGIN 评分 + Qwen 描述 + 作者 Q-Former 双向交互模型"
     )
     parser.add_argument("--model-id", default=os.environ.get("MODEL_DIR", DEFAULT_MODEL_ID))
     parser.add_argument(
@@ -1510,6 +1560,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--disable-language-feedback", action="store_true", help="消融：关闭语言到 SGIN 图节点的反馈")
     parser.add_argument("--sgin-feedback-strength", type=float, default=0.1)
     parser.add_argument("--sgin-base-loss-weight", type=float, default=0.2)
+    parser.add_argument("--interaction-mode", choices=("qformer", "residual"), default="qformer")
+    parser.add_argument("--qformer-hidden-dim", type=int, default=256)
+    parser.add_argument("--qformer-layers", type=int, default=12)
+    parser.add_argument("--qformer-heads", type=int, default=8)
+    parser.add_argument("--qformer-cross-attention-freq", type=int, default=2)
+    parser.add_argument("--qformer-dropout", type=float, default=.1)
+    parser.add_argument("--disable-visual-bridge", action="store_true", help="Q-Former 消融：关闭 SGIN→Qwen 视觉提示")
+    parser.add_argument("--sgin-attr-weight", type=float, default=1., help="与第一研究点一致：五属性序数损失求和")
+    parser.add_argument("--sgin-total-weight", type=float, default=.02, help="与第一研究点一致：原始总分 MSE 的系数")
+    parser.add_argument("--sgin-label-smoothing", type=float, default=.05)
     parser.add_argument(
         "--pass1-cache",
         default="/workspace/cache/pass1_grounding.json",
@@ -1577,9 +1637,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--set-num-inds", type=int, default=16)
     parser.add_argument("--verify-replay", action="store_true", help="Compare replay features with the first pass")
     parser.add_argument("--check-data-only", action="store_true", help="Validate CSV and folds without loading caches or weights")
-    parser.add_argument("--eval-checkpoint", default=None, help="Restore a complete v3 checkpoint and evaluate without training")
-    parser.add_argument("--lambda-score", type=float, default=1.5)
-    parser.add_argument("--lambda-total", type=float, default=0.5)
+    parser.add_argument("--eval-checkpoint", default=None, help="恢复相同架构的完整 checkpoint 并验证，不继续训练")
+    parser.add_argument("--lambda-score", type=float, default=1.5, help="历史 Qwen 评分头权重；SGIN 使用 --sgin-attr-weight")
+    parser.add_argument("--lambda-total", type=float, default=0.5, help="历史 Qwen 总分头权重；SGIN 使用 --sgin-total-weight")
     parser.add_argument("--lambda-tag", type=float, default=0.3)
     parser.add_argument("--lambda-kd", type=float, default=0.2)
     parser.add_argument("--lambda-align", type=float, default=0.1)
@@ -1601,7 +1661,7 @@ def parse_args() -> argparse.Namespace:
         "--gen-eval-batches",
         type=int,
         default=1,
-        help="验证时最多生成多少个 Tag 微批次；0 表示跳过生成",
+        help="验证时最多生成多少个 Tag 微批次；0 跳过，-1 全部生成以做完整文本评估",
     )
     parser.add_argument("--max-new-tokens", type=int, default=128)
     parser.add_argument("--small", action="store_true")
@@ -1701,6 +1761,10 @@ def main() -> None:
             raise FileNotFoundError(args.img_dir)
         if args.sgin_lr <= 0 or args.sgin_feedback_strength < 0 or args.sgin_base_loss_weight < 0:
             raise ValueError("SGIN 学习率须为正数，反馈强度及基线损失权重不可为负数")
+        if min(args.sgin_attr_weight, args.sgin_total_weight) < 0 or not 0 <= args.sgin_label_smoothing < .5:
+            raise ValueError("SGIN 损失权重不可为负，标签平滑须在 [0, .5) 内")
+        if args.interaction_mode == 'residual' and args.disable_visual_bridge:
+            raise ValueError('--disable-visual-bridge 是 Q-Former 路线的受控消融；请使用 --interaction-mode qformer')
     pass1_text_lengths = [len(pass1_records[key].text) for key in sorted(needed_keys)]
     print(
         f"[Pass1] images={len(pass1_text_lengths)}, "
@@ -1734,10 +1798,12 @@ def main() -> None:
     model, processor = prepare_model(args, device)
     if args.eval_checkpoint:
         load_checkpoint_for_evaluation(model, args.eval_checkpoint, args)
+        prediction_records = []
         metrics, generations = evaluate_epoch(
             model, val_loader, pass1_records, teacher_cache, device,
             args.tag_micro_batch_size, args.max_val_batches,
             args.gen_eval_batches, args.max_new_tokens,
+            prediction_records=prediction_records,
         )
         evaluation_dir = os.path.join(
             args.output_dir, f"eval_fold{args.fold}_{datetime_module.datetime.now():%Y%m%d_%H%M%S}",
@@ -1745,7 +1811,8 @@ def main() -> None:
         os.makedirs(evaluation_dir, exist_ok=True)
         with open(os.path.join(evaluation_dir, "evaluation.json"), "w", encoding="utf-8") as handle:
             json.dump({"checkpoint": args.eval_checkpoint, "metrics": metrics,
-                       "generations": generations, "args": vars(args)}, handle, ensure_ascii=False, indent=2)
+                       "generations": generations, "scores": prediction_records,
+                       "args": vars(args)}, handle, ensure_ascii=False, indent=2)
         print(f"[Evaluation] RMSE={metrics['Val_Image_Total_RMSE']:.4f}; {evaluation_dir}")
         return
     trainable_parameters = [
@@ -1817,7 +1884,9 @@ def main() -> None:
                                      for name in ("grounded_two_pass_framework.py", "research_modules.py",
                                                   "train_two_pass_grounded.py", "third_party/set_transformer/modules.py",
                                                    "third_party/set_transformer/models.py",
-                                                   "sgin_qwen_framework.py", "SGIN/models/sgin_network.py")},
+                                                    "sgin_qwen_framework.py", "SGIN/models/sgin_network.py",
+                                                    "query_bridges.py", "third_party/lavis_qformer/Qformer.py",
+                                                    "third_party/lavis_qformer/UPSTREAM.json")},
                    "train_images": sorted(train_keys), "val_images": sorted(val_keys)},
                   file, ensure_ascii=False, indent=2)
     with open(os.path.join(run_dir, "tag_pos_weights.json"), "w", encoding="utf-8") as file:
@@ -1853,6 +1922,7 @@ def main() -> None:
                 ),
             )
             global_step += completed_steps
+            prediction_records = []
             val_metrics, generations = evaluate_epoch(
                 model=model,
                 dataloader=val_loader,
@@ -1863,7 +1933,11 @@ def main() -> None:
                 max_val_batches=args.max_val_batches,
                 gen_eval_batches=args.gen_eval_batches,
                 max_new_tokens=args.max_new_tokens,
+                prediction_records=prediction_records,
             )
+            with open(os.path.join(run_dir, f'val_scores_epoch{epoch}.jsonl'), 'w', encoding='utf-8') as file:
+                for record in prediction_records:
+                    file.write(json.dumps(record, ensure_ascii=False) + '\n')
             epoch_metrics = {
                 "epoch": float(epoch),
                 **train_losses,

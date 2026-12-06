@@ -2,29 +2,37 @@
 
 用户于 2026-12-06 明确确认：**最终五属性分和总分由 SGIN 评分分支输出，Qwen 负责缺陷描述；两者通过交互增强评分与描述。** 第二研究点的评分目标是尽量超过第一研究点的 SGIN 基线，能否提升需要公平对照实验验证。后续实现与实验必须先读取项目根目录的 [AGENTS.md](../AGENTS.md)。
 
+当前论文设计、作者代码来源、方法适配边界、损失依据和实验矩阵见 [RESEARCH_DESIGN.md](RESEARCH_DESIGN.md)。旧 [RESEARCH_NOTES.md](RESEARCH_NOTES.md) 仅为 v3 历史记录。
+
 ## 当前默认架构：SGIN 最终评分 + Qwen 缺陷描述
 
-`run_experiments.ipynb` 和 `train_two_pass.py` 默认使用 `--scoring-model sgin`，架构标识为 `sgin_qwen_interaction_v1`。实时运行完整 SGIN，不读取冻结教师特征缓存来代替评分分支：
+`run_experiments.ipynb` 和 `train_two_pass.py` 默认使用 `--scoring-model sgin --interaction-mode qformer`，架构标识为 `sgin_qwen_qformer_v2`。实时运行完整 SGIN，双向桥执行 [BLIP-2 作者 LAVIS 的完整 Q-Former 源码](https://github.com/salesforce/LAVIS/blob/05cb670f47296522e24e7727e366b4a997d28582/lavis/models/blip2_models/Qformer.py)，原文件、BSD 许可证、固定 commit、SHA256 和唯一导入路径适配记录均在 `third_party/lavis_qformer/`。
 
 ```text
 原图 → SGIN 骨干 + 图网络 → 原始图节点、属性先验
                      │                 │
-                     │                 └→ Tag 条件化 Patch/图证据 → Soft Prompt
+                     │                 └→ Tag 条件化 Patch/图证据 → 完整视觉 Q-Former → Soft Prompt
                      │                                            ↓
                      │                     Pass 1 摘要 + Tag 问题 → Qwen → 缺陷文字
                      │                                            │
-                     │                     答案前上下文表征 → 同图 Tag 集合聚合
+                     │                     答案前上下文表征 → 同图全部 Tag 语义记忆
                      │                                            │
-                     └──────────── 有界语言反馈 ← 六个语义槽 ──────┘
+                     └──── 原 SGIN 图节点查询 → 完整反馈 Q-Former ─┘
                                       ↓
                               SGIN 原 attr_heads / total_head
                                       ↓
                               最终五属性分和总分
 ```
 
-语言反馈只修改评分头之前的图节点，没有独立 Qwen 评分头或分数相加路由。反馈投影零初始化，使起点保持同一 SGIN 的输出；反馈幅度按节点尺度限制为 0.1。评分损失每张图只计算一次，反向更新 SGIN，图片级语言梯度使用 replay 回传。文本分支使用实时 SGIN 证据的 detached 副本，避免多次微批次反向重复消耗 SGIN 计算图。SGIN 的 BatchNorm 固定已有统计量以支持图片 batch=1，参数仍参与评分训练。最终原生评分头固定为 FP32，避免 BF16 在约 80 分处仅有 0.5 分间隔的量化影响。
+两条 Q-Former 均保留 12 层 self-attention、每 2 层一次 cross-attention、query FFN 与残差归一化；默认 hidden=256、heads=8 是任务容量配置。当前不加载 BLIP-2 的预训练查询桥权重，也不宣称完整复现其两阶段预训练。
+
+语言反馈只修改评分头之前的图节点，没有独立 Qwen 评分头或分数相加路由。反馈投影零初始化，使起点保持同一 SGIN 的输出；反馈幅度按节点尺度限制为 0.1。评分损失每张图只计算一次，反向更新 SGIN，图片级语言梯度使用 replay 回传。文本分支使用实时 SGIN 证据的 detached 副本，SGIN BatchNorm 固定统计量以支持图片 batch=1，仿射参数仍训练，最终原评分头保持 FP32。
+
+评分主目标按第一研究点 `SGIN/train_eval.py` 对齐：标签平滑 0.05 的五属性累计阈值 BCE 求和 + `0.02 × 总分 MSE`。交互模型另加 0.2 倍无反馈评分辅助损失和 0.001 倍图残差正则；测试核对原函数的数值和梯度。旧 Qwen 评分用的 `--lambda-score/total` 不控制当前 SGIN 主目标，当前使用 `--sgin-attr-weight/--sgin-total-weight`。
 
 Notebook 默认 `SGIN_INIT = "checkpoint"`，恢复 `/workspace/ckpt/_model_tavar_geye37_nossl_Fold020260308_133317_best_expert.pth` 的完整骨干、图网络和评分头，SGIN 学习率为 `1e-5`。这次不直接加载 `epoch100` 骨干。若要从 SketchSiam 骨干重新训练，显式选 `SGIN_INIT = "sketchsiam"` / `--sgin-init sketchsiam`，使用 `/workspace/ckpt/resnet50_sketch_epoch100.pth`；该模式下图网络和评分头从头训练。非零 Fold 的完整 checkpoint 必须来自对应 Fold。
+
+现有完整 checkpoint 的原始切分和 SSL 训练来源尚未核实。若用于论文与第一研究点的正式对比，应填入对应实验、对应 Fold 的完整最佳模型，不能仅凭文件名或文件存在判断来源。图像/数据路径沿用 Notebook 已有服务器配置。
 
 验证同时记录最终评分和同图对照：
 
@@ -33,15 +41,17 @@ Notebook 默认 `SGIN_INIT = "checkpoint"`，恢复 `/workspace/ckpt/_model_tava
 - `Val_SGIN_Unconditioned_Total_MAE/RMSE`：当前训练后的 SGIN 在没有语言反馈时的分数。
 - `Val_SGIN_RMSE_Improvement`：初始化快照 RMSE 减最终 RMSE，正值表示本次验证更低；正式优劣仍需完整验证、原始切分核对和多次实验。
 
-Notebook 提供 `LANGUAGE_FEEDBACK = False` 作为关闭语言反馈的对照。运行检查：
+Notebook 用 `EXPERIMENT_PRESET` 选择 `full`、`no_language_feedback`、`no_visual_bridge`、`no_interaction`、`residual_bridge`、`no_patch_relations`、`no_score_to_language_gradient`。初始化、Fold、seed、原评分损失及训练预算在对照中保持一致。默认配置 5 个 epoch；两步验证会独立覆盖为 1 个 epoch、最多 2 step。运行检查：
 
 ```bash
-python -m unittest test_sgin_qwen test_research_pipeline -v
+python -m unittest test_qformer_pipeline test_sgin_qwen test_research_pipeline -v
 python train_two_pass.py --check-data-only
 python train_two_pass.py --small --small-n 10 --max-train-steps 2 --max-val-batches 1 --gen-eval-batches 1 --tag-micro-batch-size 2 --verify-replay --no-save --no-swanlab
 ```
 
-正式训练在 Notebook 的后台训练单元启动，每轮训练结束自动验证。保存内容包括完整实时 SGIN、初始化对照模型、语言反馈与聚合模块、LoRA、优化器和切分/权重哈希。新架构会拒绝旧 v3 checkpoint，避免误把 Qwen 评分头恢复为当前模型。
+正式训练在 Notebook 的后台训练单元启动，每轮训练结束自动验证。保存内容包括完整实时 SGIN、初始化对照模型、双向查询桥、LoRA、优化器和切分/权重/源码哈希。新架构拒绝旧 v1/v3 checkpoint。每轮 `val_scores_epoch*.jsonl` 保存每图最终评分、真值和对照分数；`Val_SGIN_Ordinal_Attr_*` 使用原 SGIN 阈值解码，供第一点的离散属性指标对照。
+
+训练时默认只生成少量文本作诊断，记录文本样本数及覆盖率。论文完整文本评估在最佳 checkpoint 上使用 `--gen-eval-batches -1`，Notebook 的可选评估单元已这样配置；字符 ROUGE-L 不代表语义正确性或定位精度。最终效果仍需五折完整实验。
 
 历史 Qwen 表征评分路径仅在显式 `--scoring-model qwen_legacy` 时启用；下方 v3 的教师缓存、评分头、默认架构等说明都属于该历史路径。`train_fusion.py` / `fusion_framework.py` 也保留作旧实验，未作为当前默认入口。
 

@@ -13,10 +13,10 @@ from pathlib import Path
 from PIL import Image
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from grounded_two_pass_framework import GroundedTwoPassCollaborativeFramework
 from sgin_teacher import ATTR_ORDER, build_transform, normalize_image_key
+from query_bridges import QFormerGraphFeedback, QFormerVisualPrompt, original_sgin_objective
 
 
 class LanguageGraphFeedback(nn.Module):
@@ -46,11 +46,18 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
     """Live SGIN scoring, Qwen diagnosis, and feature-level bidirectional exchange."""
 
     def __init__(self, *, sgin_model, image_dir, language_feedback=True,
-                 feedback_strength=0.1, baseline_loss_weight=0.2, **kwargs):
+                 feedback_strength=0.1, baseline_loss_weight=0.2,
+                 interaction_mode='qformer', qformer_hidden_dim=256, qformer_layers=12,
+                 qformer_heads=8, qformer_cross_attention_freq=2, qformer_dropout=.1,
+                 visual_bridge=True, sgin_attr_weight=1., sgin_total_weight=.02,
+                 sgin_label_smoothing=.05, **kwargs):
         super().__init__(**kwargs)
         # No independently fitted score head on Qwen hidden states.
         del self.score_head, self.total_score_head
-        self.architecture = "sgin_qwen_interaction_v1"
+        if interaction_mode not in ('qformer', 'residual'):
+            raise ValueError('interaction_mode must be qformer or residual')
+        self.interaction_mode = interaction_mode
+        self.architecture = f"sgin_qwen_{interaction_mode}_v2"
         self.score_source = "sgin.attr_heads+sgin.total_head"
         if list(sgin_model.attr_names) != list(ATTR_ORDER):
             raise ValueError("SGIN attribute order differs from the training targets")
@@ -59,8 +66,22 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
         self.initial_sgin = copy.deepcopy(sgin_model).requires_grad_(False).eval()
         self.language_feedback = bool(language_feedback)
         self.baseline_loss_weight = float(baseline_loss_weight)
-        self.feedback = LanguageGraphFeedback(self.d_vl, self.d_sgin,
-                                              strength=feedback_strength)
+        self.sgin_attr_weight = float(sgin_attr_weight)
+        self.sgin_total_weight = float(sgin_total_weight)
+        self.sgin_label_smoothing = float(sgin_label_smoothing)
+        if interaction_mode == 'qformer':
+            settings = dict(hidden_dim=qformer_hidden_dim, layers=qformer_layers,
+                            heads=qformer_heads, cross_attention_freq=qformer_cross_attention_freq,
+                            dropout=qformer_dropout)
+            # The feedback Q-Former reads ALL Tag tokens directly; no unused
+            # SetTransformer decoder or independent Qwen score head is retained.
+            del self.tag_set_aggregator
+            self.feedback = QFormerGraphFeedback(self.d_sgin, self.d_vl,
+                                                 strength=feedback_strength, **settings)
+            self.soft_prompt_adapter = QFormerVisualPrompt(
+                self.d_sgin, self.d_vl, self.num_prefix_tokens, enabled=visual_bridge, **settings)
+        else:
+            self.feedback = LanguageGraphFeedback(self.d_vl, self.d_sgin, strength=feedback_strength)
         self.image_dir = Path(image_dir)
         self.image_index = {normalize_image_key(p.name): p for p in self.image_dir.iterdir()
                             if p.is_file() and p.suffix.lower() in ('.jpg', '.jpeg', '.png', '.bmp', '.webp')}
@@ -104,11 +125,29 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
             evidence.update(initial_attrs=ref_attrs, initial_total=ref_total)
         return evidence
 
+    def aggregate_tag_features(self, tag_features, image_indices, num_images, score_evidence=None):
+        if self.interaction_mode == 'residual':
+            return super().aggregate_tag_features(tag_features, image_indices, num_images)
+        if score_evidence is None or len(score_evidence['score_nodes']) != num_images:
+            raise ValueError('Q-Former graph queries require matching live SGIN image nodes')
+        nodes = score_evidence['score_nodes']
+        if self.language_feedback:
+            conditioned, _, weights = self.feedback(tag_features, image_indices, nodes)
+        else:
+            conditioned = nodes + tag_features.sum() * 0.
+            weights = tag_features.new_zeros((len(tag_features), 6))
+        return conditioned, weights
+
     def _score(self, image_features, score_evidence):
         if score_evidence is None or "score_nodes" not in score_evidence:
             raise ValueError("SGIN scoring requires the live image graph")
         nodes = score_evidence["score_nodes"]
-        if self.language_feedback:
+        if self.interaction_mode == 'qformer':
+            if image_features.shape != nodes.shape:
+                raise ValueError('Q-Former must return six native SGIN graph features')
+            delta = image_features - nodes
+            nodes = image_features
+        elif self.language_feedback:
             nodes, delta = self.feedback(image_features, nodes)
         else:
             # Preserve a zero language VJP for the replay/ablation interface.
@@ -124,20 +163,26 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
         attrs, total, _, _ = self._score(image_features, score_evidence)
         return attrs, total
 
+    def predict_image_outputs(self, image_features, score_evidence=None):
+        attrs, total, logits, delta = self._score(image_features, score_evidence)
+        hard = 1 + (logits.float().clamp(-12., 12.).sigmoid() > .5).sum(-1)
+        return {'attributes': attrs, 'total': total, 'ordinal_attributes': hard,
+                'feedback_norm': delta.float().square().mean((1, 2)).sqrt()}
+
     def compute_image_score_loss(self, tag_features, image_indices, num_images,
                                  gt_scores, gt_total_scores, teacher_scores=None,
                                  score_evidence=None):
-        features, attention = self.aggregate_tag_features(tag_features, image_indices, num_images)
+        features, attention = self.aggregate_tag_features(tag_features, image_indices, num_images,
+                                                           score_evidence=score_evidence)
         attrs, total, logits, delta = self._score(features, score_evidence)
-        thresholds = torch.arange(4, device=logits.device).view(1, 1, 4)
-        ordinal_targets = (thresholds < gt_scores.float().unsqueeze(-1) - 1).float()
-        attr_loss = F.binary_cross_entropy_with_logits(logits.float(), ordinal_targets)
-        total_loss = F.smooth_l1_loss(total, gt_total_scores.float().reshape(-1))
-        base_loss = (F.binary_cross_entropy_with_logits(score_evidence['base_logits'].float(), ordinal_targets)
-                     + F.smooth_l1_loss(score_evidence['base_total'], gt_total_scores.float().reshape(-1)))
+        objective = dict(attr_weight=self.sgin_attr_weight, total_weight=self.sgin_total_weight,
+                         smoothing=self.sgin_label_smoothing)
+        score_loss, attr_loss, total_loss = original_sgin_objective(
+            logits, total, gt_scores, gt_total_scores, **objective)
+        base_loss, _, _ = original_sgin_objective(score_evidence['base_logits'],
+                                                 score_evidence['base_total'], gt_scores,
+                                                 gt_total_scores, **objective)
         regularization = delta.float().square().mean()
-        loss = (self.loss_module.lambda_score * attr_loss
-                + self.loss_module.lambda_total * total_loss
-                + self.baseline_loss_weight * base_loss + 0.001 * regularization)
-        return loss, {"loss_sgin_attr_ordinal": attr_loss, "loss_sgin_total": total_loss,
+        loss = score_loss + self.baseline_loss_weight * base_loss + 0.001 * regularization
+        return loss, {"loss_sgin_attr_ordinal": attr_loss, "loss_sgin_total_mse": total_loss,
                       "loss_sgin_unconditioned": base_loss, "loss_feedback_reg": regularization}, attrs, total, attention

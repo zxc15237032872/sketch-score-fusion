@@ -1,0 +1,20 @@
+{
+  "repository": "https://github.com/salesforce/LAVIS",
+  "commit": "05cb670f47296522e24e7727e366b4a997d28582",
+  "paper": "https://proceedings.mlr.press/v202/li23q.html",
+  "license": "BSD-3-Clause",
+  "files": {
+    "Qformer.py": {
+      "upstream_path": "lavis/models/blip2_models/Qformer.py",
+      "upstream_sha256": "9d1375ffed630df9449e7e5e69072038bf20af5bd0e1cc22ae1f2337b586f95e",
+      "local_sha256": "1a3ccca6a42f316cf765e653b8a68a495163b8abff2a4bb0d19da35f156b91a9",
+      "changes": [
+        "Import three unchanged Transformers helpers from transformers.pytorch_utils, their location in supported Transformers 4.x; all original classes and model computations retained."
+      ]
+    },
+    "LICENSE.txt": {
+      "upstream_path": "LICENSE.txt",
+      "local_sha256": "5aca00bff81e12a65992c7f2ecfece6ba7a923193c7a1d33a1b60f657e8cf11a"
+    }
+  }
+}

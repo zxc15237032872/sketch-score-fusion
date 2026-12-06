@@ -21,13 +21,21 @@
 
 ## 当前实现与历史偏差
 
+本轮用户进一步要求按论文及作者 GitHub 完整代码改造，不接受把原方法缩成简化 attention/MLP 后冒称复现。当前默认已升级为 `sgin_qwen_qformer_v2`，使用 `third_party/lavis_qformer/Qformer.py` 的完整作者 BertModel/Encoder/Layer 构建两向查询桥；来源、许可证和 SHA256 见该目录 `UPSTREAM.json`。唯一原文件适配是 Transformers 工具函数导入位置，测试逆向核对原源码哈希。
+
+SGIN→Qwen：Tag 条件查询读取 49 Patch、6 图节点和预测属性先验，形成 soft prefix。Qwen→SGIN：原 SGIN 六图节点查询同图全部 Tag 的答案前上下文，零初始化、有界投影在原评分头之前反馈。默认 12 层、cross-attention 每 2 层、hidden256/heads8 是本任务配置；不声称加载 BLIP-2 预训练桥或完整复现其两阶段预训练。旧投影桥仅为 `--interaction-mode residual` 对照。
+
+当前评分主目标对齐第一点原函数：平滑 0.05 的五属性序数 BCE 求和 + 0.02×总分 MSE；新增无反馈辅助损失和图残差正则是第二点自己的适配。原目标数值及梯度有对照测试。当前设计和文献边界以 `description21/RESEARCH_DESIGN.md` 为准，旧 `RESEARCH_NOTES.md` 已标为历史。
+
+论文对比需要原始权重训练切分和初始化来源证明。服务器现有完整 checkpoint 虽可加载，仅检查了 Fold 名称和哈希，尚未证实它是否来自第一点要求的 SketchSiam100 实验；不能把可加载等同于来源已核实。Notebook `EXPERIMENT_PRESET` 提供受控交互对照，每轮导出逐图评分记录；最终评分仍严格由原 SGIN 头输出。
+
 提交 `ba98472` 的历史 Notebook `description21/run_experiments.ipynb` 默认运行：
 
 `train_two_pass.py` → `train_two_pass_grounded.py` → `GroundedTwoPassCollaborativeFramework`。
 
 该历史路径将 Qwen 的答案前上下文隐藏表征聚合后送入 `score_head` / `total_score_head`，SGIN 提供离线证据和蒸馏目标。这不是用户要求的最终 SGIN 评分路径。2026-12-06 早先约 74 秒的真实 7B 两步测试只证明该旧路径可运行。
 
-修正后的默认入口仍为 `train_two_pass.py`，但默认 `--scoring-model sgin` 组装 `sgin_qwen_framework.py` 的 `SGINQwenCollaborativeFramework`（架构标识 `sgin_qwen_interaction_v1`）。SGIN 实时读取原图、计算骨干和图节点；Qwen 负责文字；集合聚合后的语言证据通过有界、零初始化反馈修改 SGIN 图节点；最后调用原 SGIN `attr_heads` 和 `total_head`。图片级评分损失更新实时 SGIN，微批次文本使用 detached 视觉证据、评分语言梯度通过 replay 回传。SGIN BatchNorm 使用固定统计量，以支持图片 batch=1。
+第一轮修正版本 `sgin_qwen_interaction_v1` 将评分交回实时 SGIN，但采用集合聚合加投影反馈。当前 Q-Former 版本替换了两向桥，该 v1 描述仅供历史追溯。原 SGIN `attr_heads` / `total_head`、图片级损失、detached 微批次视觉证据、replay 和固定 BatchNorm 统计的训练原则继续保持。
 
 最终 SGIN 原生评分头使用 FP32，即使 Qwen 和聚合路径开启 BF16 autocast。约 80 分处的 BF16 间隔为 0.5，不能让评分混合精度造成这种量化。
 

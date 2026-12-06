@@ -312,7 +312,7 @@ class SGINSoftPromptAdapter(nn.Module):
         self.fc2 = nn.Linear(hidden_dim, num_prefix_tokens * d_vl)
         self.token_norm = nn.LayerNorm(d_vl)
 
-    def forward(self, fused_evidence: Tensor, sgin_scores: Tensor) -> Tensor:
+    def forward(self, fused_evidence: Tensor, sgin_scores: Tensor, *, graph_nodes=None, patch_features=None) -> Tensor:
         """[B, D_sgin] 与 [B, 5] -> [B, L_soft, D_vl]。"""
         _validate_rank("fused_evidence", fused_evidence, 2)
         _validate_rank("sgin_scores", sgin_scores, 2)
@@ -880,6 +880,8 @@ class GroundedTwoPassCollaborativeFramework(nn.Module):
         soft_prompt_tokens = self.soft_prompt_adapter(
             evidence.fused_evidence,
             sgin_scores,
+            graph_nodes=graph_nodes,
+            patch_features=patch_features,
         )  # [B, D_sgin] + [B, 5] -> [B, L_soft, D_vl]
         (
             input_embeds,
@@ -975,6 +977,7 @@ class GroundedTwoPassCollaborativeFramework(nn.Module):
         tag_features: Tensor,
         image_indices: Tensor,
         num_images: int,
+        score_evidence=None,
     ) -> Tuple[Tensor, Tensor]:
         """将同一图片的 Tag 表征聚合为图片级表征。"""
         return self.tag_set_aggregator(tag_features, image_indices, num_images)
