@@ -1396,31 +1396,17 @@ _swanlab_logger = None
 
 
 def _init_swanlab(args: argparse.Namespace, run_dir: str) -> None:
-    """按显式开关初始化 SwanLab；初始化失败必须显式显示原因。"""
+    """在线初始化失败时停止；每个标量先写本地日志。"""
     global _swanlab_logger
-    if args.no_swanlab:
-        return
-    try:
-        import swanlab
-    except ImportError as error:
-        raise RuntimeError(
-            "未安装 swanlab；请安装后运行，或传入 --no-swanlab"
-        ) from error
-    name = args.swanlab_name or os.path.basename(run_dir)
-    _swanlab_logger = swanlab.init(
-        project=args.swanlab_project,
-        name=name,
-        config=vars(args),
-        mode="cloud",
-        logdir=run_dir,
-    )
+    from swanlab_tracking import SwanLabTracker
+    _swanlab_logger = SwanLabTracker(args, run_dir)
 
 
 def _log_to_swanlab(metrics: Mapping[str, float], step: int, prefix: str) -> None:
     """向已初始化的 SwanLab 写入标量。"""
     if _swanlab_logger is None:
         return
-    _swanlab_logger.log({f"{prefix}/{name}": value for name, value in metrics.items()}, step=step)
+    _swanlab_logger.log(metrics, step=step, prefix=prefix)
 
 
 def _finish_swanlab() -> None:
@@ -1798,22 +1784,27 @@ def main() -> None:
     model, processor = prepare_model(args, device)
     if args.eval_checkpoint:
         load_checkpoint_for_evaluation(model, args.eval_checkpoint, args)
-        prediction_records = []
-        metrics, generations = evaluate_epoch(
-            model, val_loader, pass1_records, teacher_cache, device,
-            args.tag_micro_batch_size, args.max_val_batches,
-            args.gen_eval_batches, args.max_new_tokens,
-            prediction_records=prediction_records,
-        )
         evaluation_dir = os.path.join(
             args.output_dir, f"eval_fold{args.fold}_{datetime_module.datetime.now():%Y%m%d_%H%M%S}",
         )
         os.makedirs(evaluation_dir, exist_ok=True)
-        with open(os.path.join(evaluation_dir, "evaluation.json"), "w", encoding="utf-8") as handle:
-            json.dump({"checkpoint": args.eval_checkpoint, "metrics": metrics,
-                       "generations": generations, "scores": prediction_records,
-                       "args": vars(args)}, handle, ensure_ascii=False, indent=2)
-        print(f"[Evaluation] RMSE={metrics['Val_Image_Total_RMSE']:.4f}; {evaluation_dir}")
+        _init_swanlab(args, evaluation_dir)
+        try:
+            prediction_records = []
+            metrics, generations = evaluate_epoch(
+                model, val_loader, pass1_records, teacher_cache, device,
+                args.tag_micro_batch_size, args.max_val_batches,
+                args.gen_eval_batches, args.max_new_tokens,
+                prediction_records=prediction_records,
+            )
+            with open(os.path.join(evaluation_dir, "evaluation.json"), "w", encoding="utf-8") as handle:
+                json.dump({"checkpoint": args.eval_checkpoint, "metrics": metrics,
+                           "generations": generations, "scores": prediction_records,
+                           "args": vars(args)}, handle, ensure_ascii=False, indent=2)
+            _log_to_swanlab(metrics, step=1, prefix='evaluation')
+            print(f"[Evaluation] RMSE={metrics['Val_Image_Total_RMSE']:.4f}; {evaluation_dir}")
+        finally:
+            _finish_swanlab()
         return
     trainable_parameters = [
         parameter for parameter in model.parameters() if parameter.requires_grad
@@ -1882,7 +1873,7 @@ def main() -> None:
                    "pass1_cache_sha256": sha256_file(args.pass1_cache),
                    "source_sha256": {name: sha256_file(os.path.join(os.path.dirname(__file__), name))
                                      for name in ("grounded_two_pass_framework.py", "research_modules.py",
-                                                  "train_two_pass_grounded.py", "third_party/set_transformer/modules.py",
+                                                  "train_two_pass_grounded.py", "swanlab_tracking.py", "third_party/set_transformer/modules.py",
                                                    "third_party/set_transformer/models.py",
                                                     "sgin_qwen_framework.py", "SGIN/models/sgin_network.py",
                                                     "query_bridges.py", "third_party/lavis_qformer/Qformer.py",

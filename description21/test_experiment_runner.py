@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -53,7 +54,8 @@ class ExperimentRunnerTests(unittest.TestCase):
 
     def start(self, **options):
         record = runner.start_training(self.project, sys.executable,
-                                       {"no-swanlab": True, **options}, self.runs, "test")
+                                       {"no-swanlab": True, **options}, self.runs, "test",
+                                       require_swanlab=False, in_notebook=False)  # CPU fake trainer
         self.manifests.append(record["manifest"])
         return record
 
@@ -133,7 +135,8 @@ class ExperimentRunnerTests(unittest.TestCase):
     def test_spawn_failure_releases_lock_and_records_failure(self):
         with self.assertRaises(OSError):
             runner.start_training(self.project, str(self.root / "missing-python"),
-                                  {"no-swanlab": True}, self.runs, "broken")
+                                  {"no-swanlab": True}, self.runs, "broken", require_swanlab=False,
+                                  in_notebook=False)
         self.assertFalse((self.runs / ".launch.lock").exists())
         self.assertEqual(runner.active_run(self.runs)["state"], "failed")
         record = self.start()
@@ -142,6 +145,61 @@ class ExperimentRunnerTests(unittest.TestCase):
     def test_invalid_label_rejected_before_any_process_starts(self):
         with self.assertRaises(ValueError):
             runner.start_training(self.project, sys.executable, {}, self.runs, "../escape")
+
+    def test_disabling_swanlab_is_rejected_before_creating_a_run(self):
+        for option in ('no-swanlab', 'no_swanlab'):
+            with self.assertRaisesRegex(RuntimeError, 'SwanLab'):
+                runner.start_training(self.project, sys.executable, {option: True}, self.runs, 'test')
+        self.assertFalse(self.runs.exists())
+
+    def test_notebook_run_streams_output_and_finishes_before_return(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            record = runner.start_training(self.project, sys.executable, {}, self.runs, 'visible')
+        self.assertEqual(record['execution_mode'], 'notebook')
+        self.assertEqual(record['state'], 'completed')
+        self.assertIn('中文路径', output.getvalue())
+        self.assertIn('中文路径', runner.log_tail(record['manifest']))
+        self.assertEqual(runner.active_run(self.runs)['exit_code'], 0)
+
+    def test_notebook_failure_is_visible_and_recorded(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                runner.start_training(self.project, sys.executable, {'exit-code': 9}, self.runs, 'bad')
+        self.assertEqual(caught.exception.returncode, 9)
+        self.assertEqual(runner.active_run(self.runs)['state'], 'failed')
+
+    def test_visible_output_arrives_before_exit_and_stop_targets_owned_child(self):
+        output = io.StringIO()
+        result = []
+        errors = []
+        def run():
+            try:
+                result.append(runner.start_training(self.project, sys.executable,
+                                                    {'delay': 10}, self.runs, 'visible'))
+            except BaseException as error:
+                errors.append(error)
+        with contextlib.redirect_stdout(output):
+            thread = threading.Thread(target=run)
+            thread.start()
+            try:
+                deadline = time.monotonic() + 10
+                while '中文路径' not in output.getvalue() and time.monotonic() < deadline:
+                    time.sleep(.05)
+                self.assertIn('中文路径', output.getvalue())
+                self.assertTrue(thread.is_alive())
+                state = runner.active_run(self.runs)
+                self.assertTrue(state['running'])
+                with self.assertRaisesRegex(RuntimeError, '已有训练'):
+                    runner.start_training(self.project, sys.executable, {}, self.runs, 'duplicate')
+            finally:
+                state = runner.active_run(self.runs)
+                if state and state['running']:
+                    runner.request_stop(state['manifest'])
+                thread.join(timeout=15)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(result[0]['state'], 'stopped')
 
 
 if __name__ == "__main__":

@@ -49,3 +49,9 @@
 将完整 `description21/` 上传或同步到服务器，包括 `third_party/lavis_qformer/`、`third_party/set_transformer/` 和两个许可证目录。服务器原有数据与权重路径见 Notebook。已运行进程不会热更新，实验必须从更新后的入口启动。
 
 新架构标识为 `sgin_qwen_qformer_v2`，拒绝旧架构自定义头。先执行 Notebook 两步测试，再按同一 Fold/seed/初始化/预算运行预设对照。论文完整文本评估使用最佳 checkpoint 的 `--gen-eval-batches -1`，不能把训练期间有限生成的 ROUGE-L 当作全验证集结果。
+
+## Notebook 与 SwanLab 运行方式补充（2026-12-06）
+
+正式训练默认在 Notebook 单元同步运行并实时输出，支持中断停止、重复启动拦截、日志与退出状态落盘。所有训练（含两步检查）默认在线 SwanLab；安装或认证失败时不能自行关闭。SDK 初始化使用 online 和 on_online_error=raise，完整标量先写入本地 journal。
+
+本地 14 项启动器/日志恢复测试和原有 29 项模型测试全部通过（共 43 项）。服务器 SwanLab 0.10.6 登录已验证，专用 Python 继承原 PPU 训练依赖。新的两步 Notebook 检查结果另行补记；这些运行方式变更不证明论文性能提升。

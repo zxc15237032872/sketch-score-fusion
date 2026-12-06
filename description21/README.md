@@ -6,6 +6,14 @@
 
 本轮 [核查与真实验证记录](REVIEW_REPORT.md)：29 项本地测试和服务器完整 12 层双向查询桥的两步 7B 训练/验证/生成均通过；这不代表已经完成五折性能比较。
 
+## 在 Jupyter Notebook 中运行
+
+打开 `run_experiments.ipynb`，依次执行初始化、配置、环境/数据检查、SwanLab 登录、两步检查，再运行第 6 节“正式训练”。正式训练直接显示在该单元下方，单元保持 `[*]`，直到训练、验证和模型保存完成；点击“中断内核”可停止本次训练。默认不再启动独立后台任务。
+
+服务器脚本位于 `/workspace/description21/train_two_pass.py`，Notebook 位于 `/workspace/description21/run_experiments.ipynb`；结果位于 `/workspace/runs/description21/`。默认 `EPOCHS=1`，沿用用户确认的完整 SGIN checkpoint。
+
+所有训练（含两步检查）均启用在线 SwanLab，初始化失败时明确报错。已登录的服务器自动复用凭据；密钥不进入 Notebook、命令行或 Git。SDK 要求 `swanlab>=0.10.4,<0.11`。每次运行输出 SwanLab 链接，同时把完整标量先写入本地 `metric_events.jsonl`，便于排查上传问题。SDK 单独安装在服务器 `/workspace/.venvs/swanlab-tracking` 时，Notebook 优先使用该 Python；它继承服务器现有训练依赖。
+
 ## 当前默认架构：SGIN 最终评分 + Qwen 缺陷描述
 
 `run_experiments.ipynb` 和 `train_two_pass.py` 默认使用 `--scoring-model sgin --interaction-mode qformer`，架构标识为 `sgin_qwen_qformer_v2`。实时运行完整 SGIN，双向桥执行 [BLIP-2 作者 LAVIS 的完整 Q-Former 源码](https://github.com/salesforce/LAVIS/blob/05cb670f47296522e24e7727e366b4a997d28582/lavis/models/blip2_models/Qformer.py)，原文件、BSD 许可证、固定 commit、SHA256 和唯一导入路径适配记录均在 `third_party/lavis_qformer/`。
@@ -48,10 +56,10 @@ Notebook 用 `EXPERIMENT_PRESET` 选择 `full`、`no_language_feedback`、`no_vi
 ```bash
 python -m unittest test_qformer_pipeline test_sgin_qwen test_research_pipeline -v
 python train_two_pass.py --check-data-only
-python train_two_pass.py --small --small-n 10 --max-train-steps 2 --max-val-batches 1 --gen-eval-batches 1 --tag-micro-batch-size 2 --verify-replay --no-save --no-swanlab
+python train_two_pass.py --small --small-n 10 --max-train-steps 2 --max-val-batches 1 --gen-eval-batches 1 --tag-micro-batch-size 2 --verify-replay --no-save
 ```
 
-正式训练在 Notebook 的后台训练单元启动，每轮训练结束自动验证。保存内容包括完整实时 SGIN、初始化对照模型、双向查询桥、LoRA、优化器和切分/权重/源码哈希。新架构拒绝旧 v1/v3 checkpoint。每轮 `val_scores_epoch*.jsonl` 保存每图最终评分、真值和对照分数；`Val_SGIN_Ordinal_Attr_*` 使用原 SGIN 阈值解码，供第一点的离散属性指标对照。
+正式训练在 Notebook 第 6 节同步运行并显示进度，每轮训练结束自动验证。保存内容包括完整实时 SGIN、初始化对照模型、双向查询桥、LoRA、优化器和切分/权重/源码哈希。新架构拒绝旧 v1/v3 checkpoint。每轮 `val_scores_epoch*.jsonl` 保存每图最终评分、真值和对照分数；`Val_SGIN_Ordinal_Attr_*` 使用原 SGIN 阈值解码，供第一点的离散属性指标对照。
 
 训练时默认只生成少量文本作诊断，记录文本样本数及覆盖率。论文完整文本评估在最佳 checkpoint 上使用 `--gen-eval-batches -1`，Notebook 的可选评估单元已这样配置；字符 ROUGE-L 不代表语义正确性或定位精度。最终效果仍需五折完整实验。
 
@@ -91,12 +99,12 @@ v3 的评分聚合结构与 v2 不同，需要重新训练，不能直接混用�
 
 推荐在 JupyterLab 打开 [run_experiments.ipynb](run_experiments.ipynb)。Notebook 集中配置
 Fold、seed、训练轮数、学习率、SwanLab 和消融开关，按单元执行环境检查、数据检查、
-两步验证与正式训练。正式任务使用 `experiment_runner.py` 在后台运行，重复点击会检查
-已有任务；内核重启后重新运行初始化、配置和“查看当前任务”即可恢复查看。
+两步验证与正式训练。正式任务使用 `experiment_runner.py` 在训练单元同步运行，实时显示日志并检查
+已有任务。结束后可重新执行初始化、配置和“查看当前任务”恢复查看结果。
 
 默认实验目录是 `/workspace/runs/description21/`，每次运行保存独立日志、命令、退出码和
 checkpoint，支持指标汇总、曲线、已保存模型评估和可选中断。API Key 使用隐藏输入，
-不写入 Notebook 或运行参数；提交 Notebook 前保持输出为空。后台任务依赖服务器容器持续运行。
+不写入 Notebook 或运行参数；提交 Notebook 前保持输出为空。训练依赖服务器容器和 Notebook 内核持续运行。
 Notebook 的 checkpoint 入口仅用于评估，未实现恢复优化器的断点续训。
 
 在服务器的项目代码目录执行（目录可由已有 `PROJECT_DIR` 指定）：
@@ -105,7 +113,7 @@ Notebook 的 checkpoint 入口仅用于评估，未实现恢复优化器的断�
 cd "$PROJECT_DIR"
 python -m unittest discover -s . -p test_research_pipeline.py -v
 python train_two_pass.py --check-data-only
-python train_two_pass.py --small --small-n 10 --max-train-steps 2 --max-val-batches 1 --gen-eval-batches 1 --tag-micro-batch-size 2 --verify-replay --no-save --no-swanlab
+python train_two_pass.py --small --small-n 10 --max-train-steps 2 --max-val-batches 1 --gen-eval-batches 1 --tag-micro-batch-size 2 --verify-replay --no-save
 ```
 
 以上检查通过后运行正式训练：

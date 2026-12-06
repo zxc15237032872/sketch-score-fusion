@@ -1,12 +1,13 @@
 """Small, standard-library runner used by run_experiments.ipynb.
 
-Training remains in train_two_pass.py. Detached runs keep their commands and
-results on disk so a reconnect or notebook-kernel restart can recover status.
+Training remains in train_two_pass.py. Notebook runs stream output synchronously;
+both notebook and explicitly detached runs retain commands and results on disk.
 Only the child environment receives credentials; manifests never serialize it.
 """
 from __future__ import annotations
 
 import datetime as dt
+import codecs
 import json
 import os
 from pathlib import Path
@@ -139,9 +140,14 @@ def active_run(runs_root: str | Path) -> dict | None:
 
 
 def start_training(project_dir: Path, python: str, options: Mapping,
-                   runs_root: Path, label: str, env: dict | None = None) -> dict:
+                   runs_root: Path, label: str, env: dict | None = None,
+                   *, require_swanlab: bool = True, in_notebook: bool = True) -> dict:
+    """Run synchronously with visible output; detached operation is explicit."""
     if not re.fullmatch(r"[\w.-]+", label):
         raise ValueError("实验名请使用中英文、数字、下划线、点或短横线")
+    if require_swanlab and any(str(key).replace('_', '-') == 'no-swanlab' and value
+                              for key, value in options.items()):
+        raise RuntimeError("用户要求所有训练接入 SwanLab；请先完成安装和认证，不能关闭上传。")
     project_dir, runs_root = Path(project_dir).resolve(), Path(runs_root).resolve()
     runs_root.mkdir(parents=True, exist_ok=True)
     lock = runs_root / ".launch.lock"
@@ -172,6 +178,8 @@ def start_training(project_dir: Path, python: str, options: Mapping,
                               for key, value in effective.items()}, "command": command}
         _write(manifest, record)
         _write(runs_root / "active_run.json", {"manifest": str(manifest)})
+        if in_notebook:
+            return _run_in_notebook(record, manifest, lock, env)
         kwargs = ({"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
                   if os.name == "nt" else {"start_new_session": True})
         worker = [str(python), "-u", str(Path(__file__).resolve()), "--worker", str(manifest)]
@@ -193,6 +201,94 @@ def start_training(project_dir: Path, python: str, options: Mapping,
         return run_status(manifest)
     finally:
         lock.unlink(missing_ok=True)
+
+
+def _interrupt_child(process) -> None:
+    if process.poll() is None:
+        if os.name == 'nt':
+            process.terminate()
+        else:
+            try:
+                os.killpg(process.pid, signal.SIGINT)
+            except ProcessLookupError:
+                pass
+
+
+def _run_in_notebook(record, manifest, lock, env):
+    """Keep the notebook cell busy and tee the child's original output to disk."""
+    child_env = dict(os.environ if env is None else env)
+    child_env.update(PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1')
+    process = None
+    finished = threading.Event()
+    stopped = threading.Event()
+    watcher = None
+    code = 1
+
+    def watch_stop():
+        while not finished.wait(.2):
+            if (manifest.parent / 'stop.request').exists():
+                stopped.set()
+                _interrupt_child(process)
+                return
+
+    print('训练单元将持续运行到训练、验证和模型保存结束。', flush=True)
+    print('运行目录：' + record['run_dir'], flush=True)
+    print('日志：' + record['log'], flush=True)
+    try:
+        kwargs = ({'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt'
+                  else {'start_new_session': True})
+        with Path(record['log']).open('wb') as log:
+            process = subprocess.Popen(record['command'], cwd=record['project_dir'], env=child_env,
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, bufsize=0, **kwargs)
+            record.update(pid=process.pid, process_identity=_identity(process.pid),
+                          execution_mode='notebook')
+            _write(manifest, record)
+            lock.unlink(missing_ok=True)
+            print(f"训练进程 PID：{process.pid}；中断本单元可停止。", flush=True)
+            watcher = threading.Thread(target=watch_stop, daemon=True)
+            watcher.start()
+            decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+            while True:
+                block = os.read(process.stdout.fileno(), 65536)
+                if not block:
+                    break
+                log.write(block)
+                log.flush()
+                # Preserve carriage returns so tqdm updates appear in this cell.
+                sys.stdout.write(decoder.decode(block))
+                sys.stdout.flush()
+            sys.stdout.write(decoder.decode(b'', final=True))
+            code = process.wait()
+    except KeyboardInterrupt:
+        stopped.set()
+        if process is not None:
+            _interrupt_child(process)
+        raise
+    finally:
+        finished.set()
+        if watcher is not None:
+            watcher.join(timeout=1)
+        if process is not None:
+            if process.poll() is None:
+                _interrupt_child(process)
+                try:
+                    process.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            code = process.returncode
+            if process.stdout is not None:
+                process.stdout.close()
+        _write(manifest.parent / 'result.json', {
+            'state': 'stopped' if stopped.is_set() else ('completed' if code == 0 else 'failed'),
+            'exit_code': code, 'finished_at': dt.datetime.now(dt.timezone.utc).isoformat(),
+        })
+    status = run_status(manifest)
+    print('\n训练单元结束：' + status['state'], flush=True)
+    if code and not stopped.is_set():
+        raise subprocess.CalledProcessError(code, record['command'])
+    return status
 
 
 def request_stop(manifest: str | Path) -> dict:
