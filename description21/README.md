@@ -10,7 +10,7 @@
 
 打开 `run_experiments.ipynb`，依次执行初始化、配置、环境/数据检查、SwanLab 登录、两步检查，再运行第 6 节“正式训练”。正式训练直接显示在该单元下方，单元保持 `[*]`，直到训练、验证和模型保存完成；点击“中断内核”可停止本次训练。默认不再启动独立后台任务。
 
-服务器脚本位于 `/workspace/description21/train_two_pass.py`，Notebook 位于 `/workspace/description21/run_experiments.ipynb`；结果位于 `/workspace/runs/description21/`。默认 `EPOCHS=1`，沿用用户确认的完整 SGIN checkpoint。
+服务器脚本位于 `/workspace/description21/train_two_pass.py`，Notebook 位于 `/workspace/description21/run_experiments.ipynb`；结果位于 `/workspace/runs/description21/`。当前 `EPOCHS=2` 表示累计目标，`RESUME_CHECKPOINT` 已填写原第1轮 last，因此只追加第2轮，沿用相同 seed42/Fold0 和超参数。
 
 所有训练（含两步检查）均启用在线 SwanLab，初始化失败时明确报错。已登录的服务器自动复用凭据；密钥不进入 Notebook、命令行或 Git。SDK 要求 `swanlab>=0.10.4,<0.11`。每次运行输出 SwanLab 链接，同时把完整标量先写入本地 `metric_events.jsonl`，便于排查上传问题。SDK 单独安装在服务器 `/workspace/.venvs/swanlab-tracking` 时，Notebook 优先使用该 Python；它继承服务器现有训练依赖。
 
@@ -52,7 +52,7 @@ Notebook 默认 `SGIN_INIT = "checkpoint"`，恢复 `/workspace/ckpt/_model_tava
 - `Val_SGIN_RMSE_Improvement`：初始化快照 RMSE 减最终 RMSE，正值表示本次验证更低；正式优劣仍需完整验证、原始切分核对和多次实验。
 - **选 best：`Val_Selection_Score = Val_Avg_Attr_QWK + Val_Image_Total_SROCC`，取最高的 epoch。** 第一项为完整五属性平均 QWK，包含艺术感染力，使用 SGIN 原阈值解码的整数预测。第二项为总分 SROCC。总分 RMSE 只作报告，不决定 best；分数相同保留先出现的 epoch。SwanLab、权重中的 selection 元数据及 Notebook 汇总使用同一规则。
 
-Notebook 用 `EXPERIMENT_PRESET` 选择 `full`、`no_language_feedback`、`no_visual_bridge`、`no_interaction`、`residual_bridge`、`no_patch_relations`、`no_score_to_language_gradient`。初始化、Fold、seed、原评分损失及训练预算在对照中保持一致。按用户当前要求，默认先跑完整 1 个 epoch 观察耗时；两步验证仍独立限制为最多 2 step。运行检查：
+Notebook 用 `EXPERIMENT_PRESET` 选择 `full`、`no_language_feedback`、`no_visual_bridge`、`no_interaction`、`residual_bridge`、`no_patch_relations`、`no_score_to_language_gradient`。初始化、Fold、seed、原评分损失及训练预算在对照中保持一致。第1轮计时实验已完成，当前配置从该轮 last 续训至累计第2轮；未选择续训时，两步验证仍独立限制为最多2 step。运行检查：
 
 ```bash
 python -m unittest test_qformer_pipeline test_sgin_qwen test_research_pipeline -v
@@ -106,7 +106,7 @@ Fold、seed、训练轮数、学习率、SwanLab 和消融开关，按单元执�
 默认实验目录是 `/workspace/runs/description21/`，每次运行保存独立日志、命令、退出码和
 checkpoint，支持指标汇总、曲线、已保存模型评估和可选中断。API Key 使用隐藏输入，
 不写入 Notebook 或运行参数；提交 Notebook 前保持输出为空。训练依赖服务器容器和 Notebook 内核持续运行。
-Notebook 的 checkpoint 入口仅用于评估，未实现恢复优化器的断点续训。
+Notebook 中 `RESUME_CHECKPOINT` 用于完整断点续训；`EVAL_CHECKPOINT` 独立用于只评估。
 
 在服务器的项目代码目录执行（目录可由已有 `PROJECT_DIR` 指定）：
 
@@ -1782,3 +1782,9 @@ python train_two_pass_baseline.py
 - `trainer_state.pt`。
 
 不要只复制 LoRA adapter 而遗漏 `two_pass_heads.pt`，否则新方法的专家融合和评分头无法恢复。
+
+## 从第 1 轮继续第 2 轮
+
+当前 Notebook 已填原第1轮的 last 路径，累计目标 EPOCHS=2；第5节只做续训核对，第6节才开始真实训练。入口恢复完整 SGIN、冻结初始化快照、双向查询桥、Qwen LoRA、优化器和原调度器；新实验记录继承第1轮指标，并在新的 SwanLab 实验中补记已保存的 epoch 汇总，逐步训练日志从原 global_step 之后继续。
+
+旧第1轮没有 RNG 状态，续训会重设随机源并恢复数据轮序，不能保证 dropout 与未中断运行逐步一致。之后保存的 checkpoint 包含 RNG、数据 generator、累计步数和参数顺序。原数据、权重和第1轮结果保留；新结果另存目录，先独立复制历史 best，再按五属性平均 QWK + 总分 SROCC 更新。

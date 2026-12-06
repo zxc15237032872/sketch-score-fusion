@@ -50,6 +50,8 @@ except ImportError:
 
 from grounded_two_pass_framework import GroundedTwoPassCollaborativeFramework
 from checkpoint_selection import QWK_KEY, SCORE_KEY, SELECTION_RULE, selection_score, with_selection_metrics
+from training_resume import (capture_training_state, prepare_resume, restore_optimizer_scheduler,
+                             restore_training_randomness, seed_resume_outputs)
 from pass1_grounding import GroundingRecord, load_grounding_records
 from sgin_teacher import (
     gather_grounded_two_pass_batch,
@@ -1342,6 +1344,7 @@ def save_checkpoint(
     epoch: int,
     metrics: Mapping[str, float],
     args: argparse.Namespace,
+    *, global_step=None, data_generator=None, schedule_total_steps=None, schedule_warmup_steps=None,
 ) -> None:
     """保存 LoRA 和完整自定义空间/聚合模块状态。"""
     os.makedirs(output_dir, exist_ok=True)
@@ -1364,16 +1367,11 @@ def save_checkpoint(
         },
         os.path.join(output_dir, "grounded_two_pass_heads.pt"),
     )
-    torch.save(
-        {
-            "optimizer": optimizer.state_dict(),
-            "scheduler": scheduler.state_dict(),
-            "epoch": epoch,
-            "selection": {"rule": SELECTION_RULE, "direction": "maximize",
-                          "score": selection_score(metrics)},
-        },
-        os.path.join(output_dir, "trainer_state.pt"),
-    )
+    trainer_state = capture_training_state(model, optimizer, scheduler, epoch, global_step,
+                                          data_generator, schedule_total_steps, schedule_warmup_steps)
+    trainer_state['selection'] = {"rule": SELECTION_RULE, "direction": "maximize",
+                                  "score": selection_score(metrics)}
+    torch.save(trainer_state, os.path.join(output_dir, "trainer_state.pt"))
 
 
 def load_checkpoint_for_evaluation(model, checkpoint_dir: str, args) -> None:
@@ -1593,6 +1591,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fold", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument('--resume-checkpoint', default=None,
+                        help='恢复模型、LoRA、优化器与调度器；epochs 是累计目标轮数')
+    parser.add_argument('--check-resume-only', action='store_true',
+                        help='只核对续训配置和数据，不加载 Qwen、不训练')
     parser.add_argument(
         "--batch-size",
         type=int,
@@ -1676,6 +1678,10 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.resume_checkpoint and args.eval_checkpoint:
+        raise ValueError('resume-checkpoint 和 eval-checkpoint 不能同时使用')
+    if args.check_resume_only and not args.resume_checkpoint:
+        raise ValueError('check-resume-only 需要指定 resume-checkpoint')
     if args.teacher_cache is None:
         args.teacher_cache = f"/workspace/cache/sgin_teacher_fold{args.fold}.pt"
     if args.epochs <= 0 or args.batch_size <= 0 or args.tag_micro_batch_size <= 0:
@@ -1793,7 +1799,18 @@ def main() -> None:
         collate_fn=collate_two_pass_images,
     )
 
+    batches_per_epoch = min(len(train_loader), args.max_train_steps if args.max_train_steps > 0 else len(train_loader))
+    resume = prepare_resume(args.resume_checkpoint, args, train_keys, val_keys, batches_per_epoch) if args.resume_checkpoint else None
+    if args.check_resume_only:
+        print('[ResumeCheck] ' + json.dumps({'checkpoint': str(resume['checkpoint']),
+              'completed_epoch': resume['epoch'], 'next_epoch': resume['epoch'] + 1,
+              'target_epoch': args.epochs, 'global_step': resume['global_step'],
+              'previous_best_score': selection_score(resume['best_metrics']),
+              'legacy_rng_missing': 'rng_state' not in resume['trainer']}))
+        return
     model, processor = prepare_model(args, device)
+    if resume is not None:
+        load_checkpoint_for_evaluation(model, str(resume['checkpoint']), args)
     if args.eval_checkpoint:
         load_checkpoint_for_evaluation(model, args.eval_checkpoint, args)
         evaluation_dir = os.path.join(
@@ -1842,6 +1859,9 @@ def main() -> None:
     )
     total_steps = max(1, args.epochs * batches_per_epoch)
     warmup_steps = int(total_steps * args.warmup_ratio)
+    if resume is not None:
+        total_steps = resume['scheduler_total_steps']
+        warmup_steps = resume['scheduler_warmup_steps']
     if args.scheduler_type == "constant":
         if get_constant_schedule_with_warmup is None:
             raise RuntimeError(
@@ -1855,6 +1875,8 @@ def main() -> None:
             num_warmup_steps=warmup_steps,
             num_training_steps=total_steps,
         )
+    if resume is not None:
+        restore_optimizer_scheduler(resume, optimizer, scheduler, model)
     print(
         f"[Schedule] type={args.scheduler_type}, image_steps={total_steps}, "
         f"warmup_steps={warmup_steps}, trainable_params="
@@ -1885,7 +1907,7 @@ def main() -> None:
                    "pass1_cache_sha256": sha256_file(args.pass1_cache),
                    "source_sha256": {name: sha256_file(os.path.join(os.path.dirname(__file__), name))
                                      for name in ("grounded_two_pass_framework.py", "research_modules.py",
-                                                  "train_two_pass_grounded.py", "swanlab_tracking.py", "checkpoint_selection.py",
+                                                  "train_two_pass_grounded.py", "swanlab_tracking.py", "checkpoint_selection.py", "training_resume.py",
                                                   "third_party/set_transformer/modules.py",
                                                    "third_party/set_transformer/models.py",
                                                     "sgin_qwen_framework.py", "SGIN/models/sgin_network.py",
@@ -1901,8 +1923,31 @@ def main() -> None:
     best_epoch_number = None
     metrics_history: List[Dict[str, float]] = []
     global_step = 0
+    start_epoch = 1
     try:
-        for epoch in range(1, args.epochs + 1):
+        if resume is not None:
+            seed_resume_outputs(resume, run_dir, save_models=not args.no_save)
+            metrics_history = resume['history']
+            best_score = selection_score(resume['best_metrics'])
+            best_epoch_number = int(resume['best_metrics']['epoch'])
+            global_step = resume['global_step']
+            start_epoch = resume['epoch'] + 1
+            for previous in metrics_history:
+                prior_epoch = int(previous['epoch'])
+                _log_to_swanlab({key: value for key, value in previous.items() if key.startswith('Val_')},
+                                prior_epoch, 'val')
+                _log_to_swanlab({key: value for key, value in previous.items()
+                                if key != 'epoch' and not key.startswith('Val_')}, prior_epoch, 'train_epoch')
+            rng_report = restore_training_randomness(resume, train_loader, args.seed, args.max_train_steps)
+            resume_record = {'checkpoint': str(resume['checkpoint']), 'completed_epoch': resume['epoch'],
+                             'next_epoch': start_epoch, 'target_epoch': args.epochs, 'global_step': global_step,
+                             'restored_optimizer_states': len(optimizer.state),
+                             'learning_rates': [group['lr'] for group in optimizer.param_groups],
+                             'selection_rule': SELECTION_RULE, 'previous_best_score': best_score, **rng_report}
+            with open(os.path.join(run_dir, 'resume_manifest.json'), 'w', encoding='utf-8') as file:
+                json.dump(resume_record, file, ensure_ascii=False, indent=2)
+            print('[Resume] ' + json.dumps(resume_record, ensure_ascii=False), flush=True)
+        for epoch in range(start_epoch, args.epochs + 1):
             train_losses, completed_steps = train_epoch(
                 model=model,
                 dataloader=train_loader,
@@ -1977,7 +2022,9 @@ def main() -> None:
 
             if not args.no_save:
                 save_checkpoint(os.path.join(run_dir, "last"), model, processor,
-                                optimizer, scheduler, epoch, val_metrics, args)
+                                optimizer, scheduler, epoch, val_metrics, args, global_step=global_step,
+                                data_generator=generator, schedule_total_steps=total_steps,
+                                schedule_warmup_steps=warmup_steps)
             if current_score is not None and current_score > best_score:
                 best_score = current_score
                 best_epoch_number = epoch
@@ -1997,6 +2044,8 @@ def main() -> None:
                         epoch=epoch,
                         metrics=val_metrics,
                         args=args,
+                        global_step=global_step, data_generator=generator,
+                        schedule_total_steps=total_steps, schedule_warmup_steps=warmup_steps,
                     )
                     print(f"[Checkpoint] 新 best 保存至 {checkpoint_dir}")
     finally:
