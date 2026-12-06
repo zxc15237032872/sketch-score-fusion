@@ -34,7 +34,7 @@
 
 Notebook 默认 `SGIN_INIT = "checkpoint"`，恢复 `/workspace/ckpt/_model_tavar_geye37_nossl_Fold020260308_133317_best_expert.pth` 的完整骨干、图网络和评分头，SGIN 学习率为 `1e-5`。这次不直接加载 `epoch100` 骨干。若要从 SketchSiam 骨干重新训练，显式选 `SGIN_INIT = "sketchsiam"` / `--sgin-init sketchsiam`，使用 `/workspace/ckpt/resnet50_sketch_epoch100.pth`；该模式下图网络和评分头从头训练。非零 Fold 的完整 checkpoint 必须来自对应 Fold。
 
-现有完整 checkpoint 的原始切分和 SSL 训练来源尚未核实。若用于论文与第一研究点的正式对比，应填入对应实验、对应 Fold 的完整最佳模型，不能仅凭文件名或文件存在判断来源。图像/数据路径沿用 Notebook 已有服务器配置。
+用户于 2026-12-06 确认上述完整 checkpoint 来自 **无标注预训练 100 epoch，再有标注训练 65 epoch**，决定先沿用这份模型。因此默认保持 `SGIN_INIT="checkpoint"`，保留已训练的图网络和评分头；不能根据文件名里的 `nossl` 反推未预训练。原始 Fold/seed/图片切分仍需在论文正式对比时核对。图像/数据路径沿用 Notebook 已有服务器配置。
 
 验证同时记录最终评分和同图对照：
 

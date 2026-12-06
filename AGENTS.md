@@ -15,6 +15,7 @@
 
 - `resnet50_sketch_epoch100.pth` 是 SketchSiam 的 ResNet50 骨干预训练权重，不是完整 SGIN 评分模型的训练结果。将文件放上服务器不代表运行入口实际加载了它。
 - 第一研究点训练好的完整 SGIN checkpoint 与该骨干权重必须区分。初始化选择需要明确记录，不要默默重置已训练的评分头。
+- 用户于 2026-12-06 确认：`/workspace/ckpt/_model_tavar_geye37_nossl_Fold020260308_133317_best_expert.pth` 的来源是先无标注预训练 100 epoch，再在有标注数据上训练 65 epoch，属于完整 SGIN 评分权重。用户决定先沿用它，因此保持 `SGIN_INIT="checkpoint"`，保留已训练评分头。不要再仅根据文件名的 `nossl` 推断未使用预训练。此确认说明训练阶段，不等同已核对原始 Fold/seed/图片切分。
 - 比较独立 SGIN 基线和交互模型时，保持图片级 train/val 划分、Fold、seed、评分范围和指标口径一致，核对原教师/基线的训练来源。同一图片的多个 Tag 不得跨 train/val，也不能把 Tag 行数当独立图片数。
 - 分别报告 SGIN 基线、交互后 SGIN 和文本/缺陷指标；Qwen 辅助指标不得代替最终评分指标。不得让真实验证分数或参考描述进入推理输入。
 - 实际训练验证必须检查最终输出张量来自哪个模块、评分损失是否更新相应评分分支。仅两步训练无报错，不足以证明架构符合用户目标或优于基线。
@@ -27,7 +28,7 @@ SGIN→Qwen：Tag 条件查询读取 49 Patch、6 图节点和预测属性先验
 
 当前评分主目标对齐第一点原函数：平滑 0.05 的五属性序数 BCE 求和 + 0.02×总分 MSE；新增无反馈辅助损失和图残差正则是第二点自己的适配。原目标数值及梯度有对照测试。当前设计和文献边界以 `description21/RESEARCH_DESIGN.md` 为准，旧 `RESEARCH_NOTES.md` 已标为历史。
 
-论文对比需要原始权重训练切分和初始化来源证明。服务器现有完整 checkpoint 虽可加载，仅检查了 Fold 名称和哈希，尚未证实它是否来自第一点要求的 SketchSiam100 实验；不能把可加载等同于来源已核实。Notebook `EXPERIMENT_PRESET` 提供受控交互对照，每轮导出逐图评分记录；最终评分仍严格由原 SGIN 头输出。
+论文对比仍需核对原始权重的训练切分。用户已确认当前完整 checkpoint 的“无标注100 epoch→有标注65 epoch”训练来源；Fold 名称和文件哈希检查不等同原始 Fold/seed/图片列表已一致。Notebook `EXPERIMENT_PRESET` 提供受控交互对照，每轮导出逐图评分记录；最终评分仍严格由原 SGIN 头输出。
 
 提交 `ba98472` 的历史 Notebook `description21/run_experiments.ipynb` 默认运行：
 
