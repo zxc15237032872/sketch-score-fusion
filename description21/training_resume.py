@@ -15,20 +15,28 @@ _MUTABLE_OPTIONS = {
     'epochs', 'output_dir', 'no_swanlab', 'swanlab_project', 'swanlab_name',
     'selection_metric', 'resume_checkpoint', 'check_resume_only', 'eval_checkpoint',
     'no_save', 'verify_replay', 'check_training_protocol_only',
+    'fork_text_loss',
 }
 
 
 def validate_resume_options(saved, current):
     """Changing model/data/loss/optimizer settings is a new experiment."""
-    saved = {**LEGACY_PROTOCOL_DEFAULTS, **saved}
-    current = {**LEGACY_PROTOCOL_DEFAULTS, **current}
+    saved = {'lambda_text': 1.0, **LEGACY_PROTOCOL_DEFAULTS, **saved}
+    current = {'lambda_text': 1.0, **LEGACY_PROTOCOL_DEFAULTS, **current}
     for options in (saved, current):
         if options['sgin_weight_decay'] is None:
             options['sgin_weight_decay'] = options.get('weight_decay')
     differences = [key for key, value in saved.items()
                    if key not in _MUTABLE_OPTIONS and current.get(key) != value]
+    changes = {}
+    if current.get('fork_text_loss'):
+        if differences != ['lambda_text']:
+            raise ValueError('文本权重分叉只允许 lambda_text 一项变化：' + ', '.join(sorted(differences)))
+        changes['lambda_text'] = {'from': saved['lambda_text'], 'to': current['lambda_text']}
+        differences.remove('lambda_text')
     if differences:
         raise ValueError('续训配置与原实验不同：' + ', '.join(sorted(differences)))
+    return changes
 
 
 def _load(path):
@@ -54,7 +62,9 @@ def prepare_resume(checkpoint, args, train_keys, val_keys, batches_per_epoch):
         raise ValueError('模型和优化器保存的 epoch 不一致')
     if args.epochs <= epoch:
         raise ValueError(f'已完成 epoch {epoch}，--epochs 应填写更大的累计目标，例如 {epoch + 1}')
-    validate_resume_options(metadata['args'], vars(args))
+    option_changes = validate_resume_options(metadata['args'], vars(args))
+    if option_changes and ('rng_state' not in trainer or trainer.get('data_generator_state') is None):
+        raise ValueError('公平文本权重对照需要保存完整随机状态的断点')
 
     manifest = json.loads((path.parent / 'split_manifest.json').read_text(encoding='utf-8'))
     if set(manifest['train_images']) != set(train_keys) or set(manifest['val_images']) != set(val_keys):
@@ -97,7 +107,7 @@ def prepare_resume(checkpoint, args, train_keys, val_keys, batches_per_epoch):
     return {'checkpoint': path, 'metadata': metadata, 'trainer': trainer, 'epoch': epoch,
             'global_step': global_step, 'history': history, 'best_checkpoint': best_path,
             'best_metrics': selected, 'scheduler_total_steps': planned_steps,
-            'scheduler_warmup_steps': warmup_steps}
+            'scheduler_warmup_steps': warmup_steps, 'option_changes': option_changes}
 
 
 def restore_optimizer_scheduler(bundle, optimizer, scheduler, model=None):

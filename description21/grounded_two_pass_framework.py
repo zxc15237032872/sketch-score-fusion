@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -404,6 +405,7 @@ class JointAttributeTextConsistencyLoss(nn.Module):
         lambda_tag: float,
         lambda_kd: float,
         lambda_align: float,
+        lambda_text: float = 1.0,
     ) -> None:
         super().__init__()
         if any(value < 0.0 for value in (lambda_score, lambda_total, lambda_tag, lambda_kd, lambda_align)):
@@ -413,6 +415,9 @@ class JointAttributeTextConsistencyLoss(nn.Module):
         self.lambda_tag = lambda_tag
         self.lambda_kd = lambda_kd
         self.lambda_align = lambda_align
+        if not math.isfinite(lambda_text) or lambda_text < 0:
+            raise ValueError("lambda_text 必须是有限的非负数")
+        self.lambda_text = float(lambda_text)
 
     def tag_objective(
         self,
@@ -426,8 +431,9 @@ class JointAttributeTextConsistencyLoss(nn.Module):
         loss: Optional[Tensor] = None
         if text_loss is not None:
             language_loss = text_loss.mean()
-            loss = language_loss
+            loss = self.lambda_text * language_loss
             components["loss_text"] = language_loss.detach()
+            components["loss_text_weighted"] = loss.detach()
         if has_defect is not None:
             target = has_defect.to(device=tag_logits.device, dtype=tag_logits.dtype).reshape(-1)
             if target.numel() != tag_logits.numel():
@@ -553,6 +559,7 @@ class GroundedTwoPassCollaborativeFramework(nn.Module):
         lambda_tag: float = 0.3,
         lambda_kd: float = 0.2,
         lambda_align: float = 0.1,
+        lambda_text: float = 1.0,
         patch_context: str = "set_transformer",
         tag_aggregator: str = "set_transformer",
         set_hidden_dim: int = 256,
@@ -630,6 +637,7 @@ class GroundedTwoPassCollaborativeFramework(nn.Module):
             lambda_tag=lambda_tag,
             lambda_kd=lambda_kd,
             lambda_align=lambda_align,
+            lambda_text=lambda_text,
         )
 
     def _tokenize_texts(self, texts: Sequence[str], device: torch.device) -> Dict[str, Tensor]:

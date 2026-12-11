@@ -888,6 +888,7 @@ def prepare_model(
         lambda_score=args.lambda_score,
         lambda_total=args.lambda_total,
         lambda_tag=args.lambda_tag,
+        lambda_text=getattr(args, 'lambda_text', 1.0),
         lambda_kd=args.lambda_kd,
         lambda_align=args.lambda_align,
         patch_context=args.patch_context,
@@ -1658,6 +1659,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lambda-score", type=float, default=1.5, help="历史 Qwen 评分头权重；SGIN 使用 --sgin-attr-weight")
     parser.add_argument("--lambda-total", type=float, default=0.5, help="历史 Qwen 总分头权重；SGIN 使用 --sgin-total-weight")
     parser.add_argument("--lambda-tag", type=float, default=0.3)
+    parser.add_argument("--lambda-text", type=float, default=1.0,
+                        help="文本生成 CE 系数；默认1保持历史训练行为")
+    parser.add_argument("--fork-text-loss", action="store_true",
+                        help="从完整断点另设对照，只允许改变文本损失系数")
     parser.add_argument("--lambda-kd", type=float, default=0.2)
     parser.add_argument("--lambda-align", type=float, default=0.1)
     parser.add_argument("--tag-pos-weight-smoothing", type=float, default=1.0)
@@ -1700,6 +1705,10 @@ def main() -> None:
         raise ValueError('resume-checkpoint 和 eval-checkpoint 不能同时使用')
     if args.check_resume_only and not args.resume_checkpoint:
         raise ValueError('check-resume-only 需要指定 resume-checkpoint')
+    if args.fork_text_loss and (not args.resume_checkpoint or args.eval_checkpoint):
+        raise ValueError('文本权重分叉必须指定完整 resume-checkpoint')
+    if not math.isfinite(args.lambda_text) or args.lambda_text < 0:
+        raise ValueError('--lambda-text 必须是有限的非负数')
     if args.teacher_cache is None:
         args.teacher_cache = f"/workspace/cache/sgin_teacher_fold{args.fold}.pt"
     if args.epochs <= 0 or args.batch_size <= 0 or args.tag_micro_batch_size <= 0:
@@ -1841,6 +1850,7 @@ def main() -> None:
         print('[ResumeCheck] ' + json.dumps({'checkpoint': str(resume['checkpoint']),
               'completed_epoch': resume['epoch'], 'next_epoch': resume['epoch'] + 1,
               'target_epoch': args.epochs, 'global_step': resume['global_step'],
+              'option_changes': resume['option_changes'],
               'previous_best_score': selection_score(resume['best_metrics']),
               'legacy_rng_missing': 'rng_state' not in resume['trainer']}))
         return
@@ -1976,6 +1986,7 @@ def main() -> None:
                              'next_epoch': start_epoch, 'target_epoch': args.epochs, 'global_step': global_step,
                              'restored_optimizer_states': len(optimizer.state),
                              'learning_rates': [group['lr'] for group in optimizer.param_groups],
+                             'option_changes': resume['option_changes'],
                              'selection_rule': SELECTION_RULE, 'previous_best_score': best_score, **rng_report}
             with open(os.path.join(run_dir, 'resume_manifest.json'), 'w', encoding='utf-8') as file:
                 json.dump(resume_record, file, ensure_ascii=False, indent=2)

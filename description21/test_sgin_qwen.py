@@ -49,6 +49,22 @@ class SmallSGIN(nn.Module):
 
 
 class SGINQwenTests(unittest.TestCase):
+    def test_text_weight_scales_only_language_gradient(self):
+        model = self.model(lambda_text=.2)
+        self.assertEqual(model.loss_module.lambda_text, .2)
+        text = torch.tensor(2., requires_grad=True)
+        logits = torch.tensor([-.4, .6], requires_grad=True)
+        target = torch.tensor([0., 1.])
+        reduced, components = model.loss_module.tag_objective(text, logits, target, None)
+        reduced_grad = torch.autograd.grad(reduced, (text, logits), retain_graph=True)
+        model.loss_module.lambda_text = 1.
+        original, _ = model.loss_module.tag_objective(text, logits, target, None)
+        original_grad = torch.autograd.grad(original, (text, logits))
+        torch.testing.assert_close(reduced_grad[0], .2 * original_grad[0])
+        torch.testing.assert_close(reduced_grad[1], original_grad[1], rtol=0, atol=0)
+        torch.testing.assert_close(components['loss_text'], text.detach())
+        torch.testing.assert_close(components['loss_text_weighted'], .2 * text.detach())
+
     def setUp(self):
         torch.manual_seed(23)
         self.temp = TemporaryDirectory()

@@ -1,5 +1,9 @@
 # description21：SGIN 评分与 Qwen 缺陷描述
 
+2026-12-11 新增文本权重单变量对照 Notebook：[run_text_loss_02.ipynb](run_text_loss_02.ipynb)。从 `sgin_aligned_v2` epoch1 的完整 `last` 分叉，只将文本生成 CE 系数从1.0降至0.2，累计目标为2，只追加一轮epoch2；模型、评分损失、分类权重、优化器、调度和随机状态均保持一致。使用 `--lambda-text 0.2 --fork-text-loss` 明确记录分叉，普通续训仍拒绝改损失配置。默认系数1.0兼容历史实验，不改变原模型结构和参数分组。
+
+该 Notebook 在正式训练单元同步执行并在线记录 SwanLab，原四轮 Notebook 与结果保留。完成后在新运行根目录导出 `epoch2_text02_metrics.json`、`epoch2_text_loss_comparison.csv` 和 `comparison_sources.json`，与原系数1.0的epoch2逐项对照。继承的epoch1仍属于原配方；best继续按五属性平均QWK＋总分SROCC选择。`loss_text` 是未加权CE，`loss_text_weighted` 是乘系数后的CE，总训练损失降低本身不能证明评分改善。
+
 用户于 2026-12-06 明确确认：**最终五属性分和总分由 SGIN 评分分支输出，Qwen 负责缺陷描述；两者通过交互增强评分与描述。** 第二研究点的评分目标是尽量超过第一研究点的 SGIN 基线，能否提升需要公平对照实验验证。后续实现与实验必须先读取项目根目录的 [AGENTS.md](../AGENTS.md)。
 
 当前论文设计、作者代码来源、方法适配边界、损失依据和实验矩阵见 [RESEARCH_DESIGN.md](RESEARCH_DESIGN.md)。旧 [RESEARCH_NOTES.md](RESEARCH_NOTES.md) 仅为 v3 历史记录。

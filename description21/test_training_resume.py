@@ -17,6 +17,21 @@ from training_resume import (capture_training_state, restore_optimizer_scheduler
 
 
 class TrainingResumeTests(unittest.TestCase):
+    def test_text_loss_fork_is_explicit_and_rejects_other_changes(self):
+        saved = {'seed': 42, 'lr': .001, 'epochs': 1}
+        current = {**saved, 'epochs': 2, 'lambda_text': .2}
+        with self.assertRaisesRegex(ValueError, 'lambda_text'):
+            validate_resume_options(saved, current)
+        report = validate_resume_options(saved, {**current, 'fork_text_loss': True})
+        self.assertEqual(report, {'lambda_text': {'from': 1., 'to': .2}})
+        with self.assertRaises(ValueError):
+            validate_resume_options(saved, {**current, 'fork_text_loss': True, 'lr': .002})
+        with self.assertRaises(ValueError):
+            validate_resume_options(saved, {**saved, 'fork_text_loss': True})
+        # Ordinary continuation of the new branch must preserve its coefficient.
+        validate_resume_options({**current, 'fork_text_loss': True},
+                                {**current, 'epochs': 3, 'fork_text_loss': False})
+
     def test_only_target_epoch_and_logging_options_can_change(self):
         saved = {'seed': 42, 'fold': 0, 'lr': .001, 'epochs': 1, 'no_swanlab': True}
         validate_resume_options(saved, {**saved, 'epochs': 2, 'no_swanlab': False})

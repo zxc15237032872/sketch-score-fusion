@@ -2,6 +2,14 @@
 
 ## 用户确认的研究目标（2026-12-06）
 
+### 文本权重分叉对照授权（2026-12-11，最新用户明确说明）
+
+- 用户已授权立即从 `sgin_aligned_v2` epoch1 的原 `last` 分叉，仅将文本生成 CE 系数从1.0改为0.2，只追加一次 epoch2，与已有原配方 epoch2 比较。此实验不能从 epoch4 接着跑，也不重训 epoch1。
+- 专用 Notebook 为 `description21/run_text_loss_02.ipynb`，累计 `EPOCHS=2`，`--lambda-text 0.2 --fork-text-loss`；模型、评分/分类损失、学习率、Fold0/seed42、数据、增强、有效batch16和调度均保持原值。普通续训仍禁止改损失系数，分叉选项也只允许 `lambda_text` 一项变化。
+- 父断点为 `/workspace/runs/description21/sgin_qwen_qformer_full_sgin_aligned_v2_f0_s42_20261206_232148_f6d977/checkpoints/grounded_fold0_20261206_232207/last`。已读回确认 epoch=1、global_step=67、完整 RNG 和数据加载器状态均存在；原配方 epoch2 的恢复记录也确认 RNG 完整恢复。新分支同样恢复模型、优化器、调度和随机状态，不能重置优化器冒称单变量对照。
+- 继续 Notebook 同步运行、SwanLab 在线及原联合选模规则。原四轮已完整结束、exit_code=0，best仍为epoch1。保留原四轮结果和Notebook，新分支另存；继承的epoch1结果属于文本系数1.0，不能标成0.2训练得到。
+- 新分支训练结束自动导出 `epoch2_text02_metrics.json`、`epoch2_text_loss_comparison.csv`、`comparison_sources.json`，对照来源为原配方epoch2的 `epoch_metrics.json`。新增 `loss_text_weighted` 记录加权文本损失，`loss_text` 仍记录原始CE；不以总训练损失数值直接比较两个配方的优劣。
+
 ### 续训授权更新（2026-12-11，最新用户明确说明）
 
 - 用户已明确要求按此前方式在原 Jupyter Notebook 中从新协议 epoch2 的 `last` 续训 epoch3、epoch4，并保留两轮各自指标。此授权更新覆盖下文旧的“仅追加 epoch2”记录；本次累计目标为 `EPOCHS=4`，不追加 epoch5、epoch6。
