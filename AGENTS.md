@@ -8,6 +8,7 @@
 - 使用 `/workspace/runs/description21/sgin_qwen_qformer_full_sgin_aligned_v2_f0_s42_resume_to_e2_20261207_052852_272298/checkpoints/grounded_fold0_20261207_052911/last`，恢复完整模型、优化器、调度器和随机状态。保持 `sgin_aligned_v2`、Fold0、seed42、模型、损失及全部优化参数不变。
 - 保持 Notebook 正式训练单元同步执行和 SwanLab 在线；按五属性平均 QWK＋总分 SROCC 选择 best，继承 epoch1 的历史 best，不能从 epoch1 best 重新开始冒充连续训练。
 - 每轮完整指标持续保存在新运行的 `epoch_metrics.json`，逐图评分按 `val_scores_epoch3.jsonl`、`val_scores_epoch4.jsonl` 分开保留；训练单元结束后另外导出 `epoch3_metrics.json`、`epoch4_metrics.json` 和 `epoch3_4_metrics.csv`，便于查看全部指标。
+- 2026-12-11 14:40（北京时间）已通过原 Notebook 的正式训练单元实际启动本次续训，运行目录 `/workspace/runs/description21/sgin_qwen_qformer_full_sgin_aligned_v2_f0_s42_resume_to_e4_20261211_144059_ac8f5c`，日志为该目录 `train.log`，`run.json` 的 `execution_mode=notebook`。启动日志确认 completed_epoch=2、next_epoch=3、target_epoch=4、global_step=134、恢复1023项优化器状态、rng_restored=true；SGIN/桥学习率分别1e-5/8e-5。SwanLab 在线实验为 `https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/tl01uale`。此条仅记录启动证据，不能当作 epoch3、epoch4 已完成或已有验证结果；后续先读取该目录状态，不要重复启动。
 
 ### 学位论文定位更新（2026-12-07，最新用户明确说明）
 
