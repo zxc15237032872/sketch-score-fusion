@@ -2,6 +2,13 @@
 
 ## 用户确认的研究目标（2026-12-06）
 
+### 续训授权更新（2026-12-11，最新用户明确说明）
+
+- 用户已明确要求按此前方式在原 Jupyter Notebook 中从新协议 epoch2 的 `last` 续训 epoch3、epoch4，并保留两轮各自指标。此授权更新覆盖下文旧的“仅追加 epoch2”记录；本次累计目标为 `EPOCHS=4`，不追加 epoch5、epoch6。
+- 使用 `/workspace/runs/description21/sgin_qwen_qformer_full_sgin_aligned_v2_f0_s42_resume_to_e2_20261207_052852_272298/checkpoints/grounded_fold0_20261207_052911/last`，恢复完整模型、优化器、调度器和随机状态。保持 `sgin_aligned_v2`、Fold0、seed42、模型、损失及全部优化参数不变。
+- 保持 Notebook 正式训练单元同步执行和 SwanLab 在线；按五属性平均 QWK＋总分 SROCC 选择 best，继承 epoch1 的历史 best，不能从 epoch1 best 重新开始冒充连续训练。
+- 每轮完整指标持续保存在新运行的 `epoch_metrics.json`，逐图评分按 `val_scores_epoch3.jsonl`、`val_scores_epoch4.jsonl` 分开保留；训练单元结束后另外导出 `epoch3_metrics.json`、`epoch4_metrics.json` 和 `epoch3_4_metrics.csv`，便于查看全部指标。
+
 ### 学位论文定位更新（2026-12-07，最新用户明确说明）
 
 - 用户当前目标是完成学位论文的第二个研究点，不是期刊投稿。第二点可以围绕“SGIN评分＋Qwen缺陷描述”的联合任务与大小模型协同展开；评分提高仍是优化愿望，但不能把所有评分指标超过第一点当作第二点成立的唯一门槛。

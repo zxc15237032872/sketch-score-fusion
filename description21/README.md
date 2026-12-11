@@ -10,7 +10,9 @@
 
 打开 `run_experiments.ipynb`，依次执行初始化、配置、环境/数据检查、SwanLab 登录、训练协议只读核对（可选两步训练），再运行第 6 节“正式训练”。正式训练直接显示在该单元下方，单元保持 `[*]`，直到训练、验证和模型保存完成；点击“中断内核”可停止本次训练。默认不再启动独立后台任务。
 
-服务器脚本位于 `/workspace/description21/train_two_pass.py`，Notebook 位于 `/workspace/description21/run_experiments.ipynb`；结果位于 `/workspace/runs/description21/`。当前 `TRAINING_PROTOCOL="sgin_aligned_v2"`、累计 `EPOCHS=2`：`RESUME_CHECKPOINT` 已指向该新协议第1轮的last，只追加第2轮；与最初legacy两轮无关。该第1轮联合指标为1.7012072994（QWK=0.8015400031、总分SROCC=0.8996672963），best保留，续训结果另存目录。全部模型、损失及优化参数不变，恢复完整断点和随机状态。
+服务器脚本位于 `/workspace/description21/train_two_pass.py`，Notebook 位于 `/workspace/description21/run_experiments.ipynb`；结果位于 `/workspace/runs/description21/`。2026-12-11 用户已授权从新协议第2轮的 `last` 继续第3、4轮：当前 `TRAINING_PROTOCOL="sgin_aligned_v2"`、累计 `EPOCHS=4`，`RESUME_CHECKPOINT` 指向 `sgin_qwen_qformer_full_sgin_aligned_v2_f0_s42_resume_to_e2_20261207_052852_272298/checkpoints/grounded_fold0_20261207_052911/last`。与最初 legacy 两轮无关。继承第1轮联合指标1.7012072994（QWK=0.8015400031、总分SROCC=0.8996672963）的历史 best，续训结果另存目录，仍按相同联合规则选模。全部模型、损失及优化参数不变，恢复完整断点和随机状态。
+
+第3、4轮的完整指标分别保留在新运行的 `epoch_metrics.json` 中，逐图评分分别保存为 `val_scores_epoch3.jsonl`、`val_scores_epoch4.jsonl`。正式训练单元结束后，自动在新运行根目录额外导出 `epoch3_metrics.json`、`epoch4_metrics.json` 和 `epoch3_4_metrics.csv`；CSV 包含两轮全部已有指标，Notebook 同时显示主要评分与缺陷分类指标。
 
 所有训练（含两步检查）均启用在线 SwanLab，初始化失败时明确报错。已登录的服务器自动复用凭据；密钥不进入 Notebook、命令行或 Git。SDK 要求 `swanlab>=0.10.4,<0.11`。每次运行输出 SwanLab 链接，同时把完整标量先写入本地 `metric_events.jsonl`，便于排查上传问题。SDK 单独安装在服务器 `/workspace/.venvs/swanlab-tracking` 时，Notebook 优先使用该 Python；它继承服务器现有训练依赖。
 
