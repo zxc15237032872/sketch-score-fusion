@@ -9,6 +9,7 @@
 - 父断点为 `/workspace/runs/description21/sgin_qwen_qformer_full_sgin_aligned_v2_f0_s42_20261206_232148_f6d977/checkpoints/grounded_fold0_20261206_232207/last`。已读回确认 epoch=1、global_step=67、完整 RNG 和数据加载器状态均存在；原配方 epoch2 的恢复记录也确认 RNG 完整恢复。新分支同样恢复模型、优化器、调度和随机状态，不能重置优化器冒称单变量对照。
 - 继续 Notebook 同步运行、SwanLab 在线及原联合选模规则。原四轮已完整结束、exit_code=0，best仍为epoch1。保留原四轮结果和Notebook，新分支另存；继承的epoch1结果属于文本系数1.0，不能标成0.2训练得到。
 - 新分支训练结束自动导出 `epoch2_text02_metrics.json`、`epoch2_text_loss_comparison.csv`、`comparison_sources.json`，对照来源为原配方epoch2的 `epoch_metrics.json`。新增 `loss_text_weighted` 记录加权文本损失，`loss_text` 仍记录原始CE；不以总训练损失数值直接比较两个配方的优劣。
+- 已于2026-12-11 23:22（北京时间）在专用Notebook正式单元启动，运行目录 `/workspace/runs/description21/sgin_qwen_qformer_text02_full_sgin_aligned_v2_f0_s42_resume_to_e2_20261211_232239_44ed09`，脚本 `/workspace/description21/train_two_pass.py`，日志为运行目录的 `train.log`，`execution_mode=notebook`。启动记录确认从epoch1/step67恢复1023项优化器状态、rng_restored=true，唯一option_changes为lambda_text 1.0→0.2。SwanLab在线链接 `https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/soug1a32`；实现提交为 `b983399`。此条仅是启动证据，后续应先读取该目录状态，不要重复启动，也不能当作该轮已完成或已改善评分。
 
 ### 续训授权更新（2026-12-11，最新用户明确说明）
 
