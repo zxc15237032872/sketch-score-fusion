@@ -10,7 +10,8 @@
 - Notebook正式单元同步执行、SwanLab在线。每轮保存完整验证指标、逐图评分和反馈诊断，校验SGIN参数及缓冲区哈希不变；best仅按五属性平均QWK＋总分SROCC更新，继承原epoch2的1.7015415183。历史权重和旧Notebook保留；完整结束导出epoch3—10各轮JSON、epochs1_10_metrics.csv和epochs3_10_metrics.csv。继承的epoch1/2不能标为本次新训练结果。
 - 延长训练只是测试更多优化步数是否有益，不保证指标上升，也不能据此自动声称图片对应语言语义有效。已知原配方epoch2—4下降，两个最新单轮对照也未改善评分；当前暂不修改架构、损失或数据来混淆时长对照。按以往实测每轮约3小时，追加8轮约一天，最终以实际日志为准。
 - 上个三阶段序列已于2026-12-12 19:39全部结束，最后阶段exit_code=0。固定eval分支epoch2平均QWK=0.7999929838、总分SROCC=0.8987657670、联合=1.6987587508、RMSE=3.9245119095、Tag F1=0.6248689453；其SGIN哈希训练前后完全一致。修正文案分支epoch2平均QWK=0.7980379952、总分SROCC=0.8915778562、联合=1.6896158513、RMSE=4.2704834938、Tag F1=0.6667860340；目录 `/workspace/runs/description21/sgin_text_scope_v3_f0_s42_resume_to_e2_20261212_163125_2fdbd2`，SwanLab `https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/yspgob30`。两条新分支best均继承原epoch1，但更早的冻结Dropout保留分支best仍是其epoch2，不能把局部分支best等同全局best。
-- 本节先记录新授权及计划，不等同已实际启动；下一步先读active_run.json和服务器断点，再执行新Notebook。启动后应补充真实运行路径、SwanLab链接及恢复证据，不得重复启动。
+- 本次已于2026-12-12 19:48在专用Notebook正式单元实际启动，运行目录 `/workspace/runs/description21/sgin_qwen_qformer_frozen_sgin_long_full_sgin_aligned_v2_f0_s42_resume_to_e10_20261212_194859_158c0b`，日志train.log，`execution_mode=notebook`，checkpoint目录 `checkpoints/grounded_fold0_20261212_194919`。SwanLab在线实验 `https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/jyspjezs`，实现提交 `9f24524`。19:49启动日志确认completed_epoch=2、next_epoch=3、target_epoch=10、global_step=134、恢复1023项AdamW状态、rng_restored=true、option_changes={}、SGIN可训练参数0、Dropout保留、SGIN起始哈希e2fe15ff6c899d5fc4c3d81d7cb03a4900ed9260f5c8f30a0c72392a352b06fc。
+- 此条仅是实际启动证据，epoch3—10是否完成必须读取该目录和active_run.json。旧active_control_series.json仍指向已完成的三阶段序列，不能据其completed误判本次长程训练已结束；不得重复启动或声称已提升。
 
 ### 监督范围及专家模式对照授权（2026-12-12，最新）
 
