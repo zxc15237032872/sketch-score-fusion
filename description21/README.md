@@ -6,6 +6,8 @@
 
 语言诊断比较正确图片上下文、跨图错配、逐Tag平均上下文和无反馈，保存缓存、逐图分数和JSON；它检验整段答案前Qwen上下文的作用，包含视觉前缀及SGIN先验，不能单独证明生成文字语义有效。队列状态由 `active_control_series.json` 指向，结束后导出完整 `comparison.csv`。两个训练分支均只追加一轮，继承epoch1不属于处理后结果；文本参考改变后，不直接比较跨版本CE或文本重叠指标。
 
+该序列已在2026-12-12 13:16实际启动（`control_series/20261212_131625_8e457d`）。诊断完成后，跨图错配使SROCC从0.89987155变为0.89981230，平均总分绝对变动0.010244分，五属性整数等级无变化；说明当前反馈对图片对应上下文的依赖较弱，不能据此单独归因于文字语义。冻结eval训练已于13:24启动，完整恢复1023项AdamW状态和RNG，文本修正分支排队。实时状态请读队列文件，不要依据此启动记录重复运行。实际训练与验证结果尚待完成，详情见根目录AGENTS.md。
+
 2026-12-12 新增冻结SGIN的对照：[run_frozen_sgin.ipynb](run_frozen_sgin.ipynb)。从原配方epoch1完整last恢复，只追加一轮epoch2，冻结SGIN骨干、图网络和原评分头；交互模块、Qwen LoRA及描述/缺陷模块继续更新。文本系数保持1.0，使用 `--freeze-sgin --fork-freeze-sgin`，普通续训仍拒绝改冻结策略。保留原训练增强/Dropout和固定BN统计，保留两组AdamW状态；冻结参数留在原组内，但grad=None，不参与优化或权重衰减。
 
 该Notebook同步训练并在线记录SwanLab，结束后导出 `epoch2_frozen_sgin_metrics.json`、`epoch2_frozen_sgin_comparison.csv`，以及 `sgin_freeze_audit.json`、`feedback_diagnostics_epoch2.json`。冻结审计校验SGIN所有参数和缓冲区哈希不变；诊断统计逐图评分修正、属性等级变化和图片间答案前语言表征的余弦差异，仅作描述性证据，不等同语言相关性的因果检验。保留原epoch1 best，仍按五属性平均QWK＋总分SROCC选模。
