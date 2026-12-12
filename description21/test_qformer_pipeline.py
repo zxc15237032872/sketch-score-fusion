@@ -51,7 +51,10 @@ class QFormerPipelineTests(unittest.TestCase):
                     'tag_rows': [{'dimension': 'structure', 'tag': f'tag{j}', 'prompt': 'question',
                                   'target_text': 'answer', 'has_defect': float(j % 2)} for j in range(3)]}
                    for i in range(2)]
-        batches = [T.collate_two_pass_images([s]) for s in samples]
+        class Batches(list):
+            pass
+        batches = Batches(T.collate_two_pass_images([s]) for s in samples)
+        batches.dataset = SimpleNamespace(samples=samples)
         records = {f'image{i}': GroundingRecord(text='summary', regions=()) for i in range(2)}
         cache = []
         T.evaluate_epoch(model, batches, records, {}, torch.device('cpu'), 2, 0, 0, 2,
