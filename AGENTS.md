@@ -10,6 +10,7 @@
 - 每轮记录SGIN参数与缓冲区哈希（`sgin_freeze_audit.json`），变动即报错；step记录冻结标志和SGIN梯度张量数。验证保存逐图原始SGIN/交互后总分、属性及等级，并导出 `feedback_diagnostics_epoch2.json`（反馈修正分布、属性等级变化率、不同图片的答案前Tag上下文平均表征余弦统计）。这些统计不能单独证明语言语义有效或无效。
 - Notebook结束后导出 `epoch2_frozen_sgin_metrics.json`、`epoch2_frozen_sgin_comparison.csv`、冻结审计和反馈诊断。对照包括原epoch1、原配方epoch2；继承epoch1不属于冻结训练结果。不自动追加多轮或其他消融。
 - 上一次文本0.2分支已正常结束：epoch2平均QWK=0.8017260548、总分SROCC=0.8968727265、联合=1.6985987812、RMSE=3.9920918941，best仍为原epoch1（1.7012072994）。相较原epoch2仅轻微改善属性，未挽回总分；不能把文本权重过大当作已确认主因。
+- 冻结SGIN对照已于2026-12-12 08:42在 `run_frozen_sgin.ipynb` 正式训练单元启动。运行目录 `/workspace/runs/description21/sgin_qwen_qformer_frozen_sgin_full_sgin_aligned_v2_f0_s42_resume_to_e2_20261212_084235_566b78`，日志为该目录 `train.log`，`execution_mode=notebook`。SGIN可训练参数=0、恢复1023项优化器状态、rng_restored=true；唯一option_changes为freeze_sgin False→True。SwanLab在线实验 `https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/wzj4kiqx`，实现提交 `3bef28d`。启动时SGIN状态SHA256为 `e2fe15ff6c899d5fc4c3d81d7cb03a4900ed9260f5c8f30a0c72392a352b06fc`。此条仅记录启动证据，先读取该目录状态，不要重复启动或冒称本轮已完成/已提升。
 
 ### 文本权重分叉对照授权（2026-12-11，最新用户明确说明）
 
