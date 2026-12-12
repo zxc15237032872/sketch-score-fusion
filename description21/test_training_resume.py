@@ -17,6 +17,20 @@ from training_resume import (capture_training_state, restore_optimizer_scheduler
 
 
 class TrainingResumeTests(unittest.TestCase):
+    def test_mode_and_text_scope_forks_preserve_other_options(self):
+        saved = {'seed': 42, 'lr': .001, 'epochs': 1, 'per_defect_csv': '002.csv'}
+        mode = {**saved, 'epochs': 2, 'freeze_sgin': True, 'sgin_frozen_eval': True, 'fork_frozen_eval': True}
+        self.assertEqual(set(validate_resume_options(saved, mode)), {'freeze_sgin', 'sgin_frozen_eval'})
+        self.assertEqual(set(validate_resume_options({**saved, 'freeze_sgin': True}, mode)), {'sgin_frozen_eval'})
+        scope = {**saved, 'epochs': 2, 'per_defect_csv': '003.csv', 'fork_text_scope': True}
+        self.assertEqual(set(validate_resume_options(saved, scope)), {'per_defect_csv'})
+        for options in (mode, scope):
+            for changes in ({'lr': .002}, {'lambda_text': .2}, {'fork_text_loss': True}):
+                with self.subTest(options=options, changes=changes), self.assertRaises(ValueError):
+                    validate_resume_options(saved, {**options, **changes})
+        with self.assertRaises(ValueError):
+            validate_resume_options(saved, {**mode, 'sgin_frozen_eval': False})
+
     def test_freeze_sgin_fork_does_not_allow_text_or_optimizer_changes(self):
         saved = {'seed': 42, 'lr': .001, 'epochs': 1}
         fork = {**saved, 'epochs': 2, 'freeze_sgin': True, 'fork_freeze_sgin': True}

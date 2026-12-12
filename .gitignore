@@ -41,3 +41,4 @@ Thumbs.db
 
 # User-supplied SGIN reference: version source, keep local example data local.
 SGIN/dataset_100/
+csv_data/generated/

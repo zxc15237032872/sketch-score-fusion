@@ -27,6 +27,57 @@ torch.set_num_threads(1)
 
 
 class QFormerPipelineTests(unittest.TestCase):
+    def test_frozen_eval_policy_survives_mode_transitions(self):
+        model = self.model(freeze_sgin=True, sgin_frozen_eval=True)
+        model.sgin.dropout = torch.nn.Dropout(.3)
+        for _ in range(2):
+            model.eval(); model.train()
+            self.assertTrue(model.training)
+            self.assertFalse(model.sgin.training)
+            self.assertFalse(model.sgin.dropout.training)
+            self.assertTrue(model.feedback.training)
+            self.assertTrue(model.soft_prompt_adapter.training)
+            self.assertFalse(model.initial_sgin.training)
+        original = self.model(freeze_sgin=True).train()
+        self.assertTrue(original.sgin.training)
+        self.assertFalse(original.sgin.bn.training)
+
+    def test_counterfactual_cache_replays_and_keeps_graph_and_weights_fixed(self):
+        from semantic_counterfactuals import run_counterfactuals, align_bag
+        model = self.model(freeze_sgin=True).eval()
+        torch.nn.init.normal_(model.feedback.output_projection.weight, std=.02)
+        samples = [{'image_name': f'image{i}.png', 'image_key': f'image{i}',
+                    'gt_scores': torch.tensor([2., 3., 4., 3., 2.]), 'gt_total_score': torch.tensor(82. + i),
+                    'tag_rows': [{'dimension': 'structure', 'tag': f'tag{j}', 'prompt': 'question',
+                                  'target_text': 'answer', 'has_defect': float(j % 2)} for j in range(3)]}
+                   for i in range(2)]
+        batches = [T.collate_two_pass_images([s]) for s in samples]
+        records = {f'image{i}': GroundingRecord(text='summary', regions=()) for i in range(2)}
+        cache = []
+        T.evaluate_epoch(model, batches, records, {}, torch.device('cpu'), 2, 0, 0, 2,
+                         diagnostic_cache=cache)
+        reordered = {**cache[1], 'tag_names': cache[1]['tag_names'][::-1],
+                     'tag_features': cache[1]['tag_features'].flip(0)}
+        torch.testing.assert_close(align_bag(reordered, cache[0]['tag_names']), cache[1]['tag_features'])
+        cache[1] = reordered
+        digest = sgin_state_digest(model)
+        summary, rows = run_counterfactuals(model, cache, torch.device('cpu'))
+        self.assertEqual(len(rows), 8)
+        self.assertTrue(summary['matched_replay_verified'])
+        self.assertEqual(sgin_state_digest(model), digest)
+        self.assertTrue(all(d['image_key'] != d['donor_image_key'] for d in summary['donors']))
+        # A zero feedback projection makes every language intervention equivalent.
+        with torch.no_grad():
+            model.feedback.output_projection.weight.zero_()
+        for item in cache:
+            output = model.predict_image_outputs(item['graph_nodes'][None],
+                                                {'score_nodes': item['graph_nodes'][None]})
+            item['matched_total'] = float(output['total'][0])
+            item['matched_ordinal'] = output['ordinal_attributes'][0].tolist()
+        _, neutral = run_counterfactuals(model, cache, torch.device('cpu'))
+        for i in range(2):
+            self.assertEqual(len({r['total_pred'] for r in neutral if r['image_key'] == f'image{i}'}), 1)
+
     def test_frozen_sgin_full_qformer_replay_updates_only_interaction(self):
         model = self.model(freeze_sgin=True)
         torch.nn.init.normal_(model.feedback.output_projection.weight, std=.02)

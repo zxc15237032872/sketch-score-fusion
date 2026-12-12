@@ -15,22 +15,37 @@ _MUTABLE_OPTIONS = {
     'epochs', 'output_dir', 'no_swanlab', 'swanlab_project', 'swanlab_name',
     'selection_metric', 'resume_checkpoint', 'check_resume_only', 'eval_checkpoint',
     'no_save', 'verify_replay', 'check_training_protocol_only',
-    'fork_text_loss', 'fork_freeze_sgin',
+    'fork_text_loss', 'fork_freeze_sgin', 'fork_frozen_eval', 'fork_text_scope',
+    'feedback_counterfactuals',
 }
 
 
 def validate_resume_options(saved, current):
     """Changing model/data/loss/optimizer settings is a new experiment."""
-    saved = {'lambda_text': 1.0, 'freeze_sgin': False, **LEGACY_PROTOCOL_DEFAULTS, **saved}
-    current = {'lambda_text': 1.0, 'freeze_sgin': False, **LEGACY_PROTOCOL_DEFAULTS, **current}
+    defaults = {'lambda_text': 1.0, 'freeze_sgin': False, 'sgin_frozen_eval': False}
+    saved = {**defaults, **LEGACY_PROTOCOL_DEFAULTS, **saved}
+    current = {**defaults, **LEGACY_PROTOCOL_DEFAULTS, **current}
     for options in (saved, current):
         if options['sgin_weight_decay'] is None:
             options['sgin_weight_decay'] = options.get('weight_decay')
     differences = [key for key, value in saved.items()
                    if key not in _MUTABLE_OPTIONS and current.get(key) != value]
     changes = {}
-    if current.get('fork_text_loss') and current.get('fork_freeze_sgin'):
-        raise ValueError('不能同时分叉文本权重和SGIN冻结策略')
+    forks = ('fork_text_loss', 'fork_freeze_sgin', 'fork_frozen_eval', 'fork_text_scope')
+    if sum(bool(current.get(k)) for k in forks) > 1:
+        raise ValueError('一次只能执行一种已声明的分叉对照')
+    if current.get('fork_frozen_eval'):
+        allowed = {'sgin_frozen_eval'} | ({'freeze_sgin'} if not saved['freeze_sgin'] else set())
+        if set(differences) != allowed or not current['freeze_sgin'] or not current['sgin_frozen_eval']:
+            raise ValueError('固定SGIN eval分叉只允许冻结策略及其运行模式变化')
+        for key in differences:
+            changes[key] = {'from': saved[key], 'to': current[key]}
+        differences = []
+    if current.get('fork_text_scope'):
+        if differences != ['per_defect_csv']:
+            raise ValueError('文本范围修正分叉只允许per_defect_csv变化')
+        changes['per_defect_csv'] = {'from': saved['per_defect_csv'], 'to': current['per_defect_csv']}
+        differences = []
     if current.get('fork_freeze_sgin'):
         if differences != ['freeze_sgin'] or saved['freeze_sgin'] or not current['freeze_sgin']:
             raise ValueError('冻结SGIN分叉只允许freeze_sgin从False变为True：' + ', '.join(sorted(differences)))
@@ -81,7 +96,17 @@ def prepare_resume(checkpoint, args, train_keys, val_keys, batches_per_epoch):
                                ('pass1_cache', 'pass1_cache_sha256')):
         digest = hashlib.sha256(Path(getattr(args, option)).read_bytes()).hexdigest()
         if digest != manifest[digest_key]:
-            raise ValueError(f'续训数据内容变化：{option}')
+            if option == 'per_defect_csv' and getattr(args, 'fork_text_scope', False):
+                from text_scope_revision import validate_revision
+                source = Path(metadata['args']['per_defect_csv'])
+                if hashlib.sha256(source.read_bytes()).hexdigest() != manifest[digest_key]:
+                    raise ValueError('文本修正的原始文件与父实验哈希不一致')
+                report = validate_revision(source, getattr(args, option))
+                option_changes['per_defect_csv']['audit'] = report
+            else:
+                raise ValueError(f'续训数据内容变化：{option}')
+        elif option == 'per_defect_csv' and getattr(args, 'fork_text_scope', False):
+            raise ValueError('文本范围修正分叉的数据内容没有变化')
 
     history_path = path.parent / 'epoch_metrics.json'
     history = json.loads(history_path.read_text(encoding='utf-8')) if history_path.is_file() else []

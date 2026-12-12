@@ -2,6 +2,15 @@
 
 ## 用户确认的研究目标（2026-12-06）
 
+### 监督范围及专家模式对照授权（2026-12-12，最新）
+
+- 用户明确同意由助手继续安排此前诊断计划。本次范围为 `description21/run_supervision_mode_controls.ipynb` 内同步串行的三个阶段：现有冻结SGIN最佳epoch2的只读语言上下文错配诊断；原epoch1分叉、冻结SGIN并固定eval模式的一轮epoch2；同一原epoch1独立分叉、仅改负例描述范围的一轮epoch2。此授权覆盖旧记录的“不得自动追加其他消融”，但不授权更多轮次、权重扫描或直接重写架构。失败或中断即停止后续队列。
+- 两个训练阶段都恢复原 `sgin_aligned_v2` epoch1完整last，不从冻结epoch2或文本0.2分支续接；累计EPOCHS=2，lambda_text=1.0。完整AdamW、调度器、随机及加载器状态恢复，保留Fold0/seed42、增强、batch与损失。Notebook同步、SwanLab在线及五属性平均QWK＋总分SROCC选模不变。
+- `--freeze-sgin --sgin-frozen-eval --fork-frozen-eval` 相对原epoch1改变冻结策略和SGIN运行模式；相对已有冻结对照只改运行模式。只关闭SGIN内部训练Dropout，框架仍train，图像增强、LoRA及交互模块训练状态保留，固定BN统计，冻结审计继续启用。旧冻结保留Dropout是已记录的控制设定，不能称为已确认程序错误。
+- `--fork-text-scope` 只允许CSV路径及经确定性审计的负例target_text变化。原002 SHA256为 `6c816f141f60ff964639a29efb96a58afbe7620e4685787e9c118c06ee5784d1`，新003为 `4b0434e6415cab7af8d4da15e36c7112b09c278869ba316d73dac98ceb288161`。`text_scope_revision.py`仅将19707条负例的否定范围限制到对应Tag；13768条正例、所有分数/标签/图片/列和行顺序不变，保留每Tag20种负例句式。规则修正不是新增专家标注，也不解决模板缺少图片细节的全部问题。原始数据保留，生成文件不提交Git。
+- 只读诊断 `--feedback-counterfactuals --eval-checkpoint .../grounded_fold0_20261212_084255/best`：同图语言上下文、固定seed42无自配的跨图错配、逐Tag无标签平均上下文、无反馈。只缓存一次验证上下文，图节点与原SGIN头固定；先核验matched重放一致和SGIN哈希不变。交换的是含视觉提示和SGIN先验的答案前Qwen上下文，不能将结果单独归因于生成文字语义。平均上下文仅为验证诊断，不参与选模或部署。所有结论须等待实际结果。
+- 队列状态为 `/workspace/runs/description21/active_control_series.json` 指向的series.json；每阶段独立目录。逐图分数、冻结审计、反事实诊断及对照CSV保留。继承epoch1不是新方案训练结果；不同文本版本的CE或文本重叠指标不能直接作为提升证据。
+
 ### 冻结SGIN对照授权（2026-12-12，最新用户明确说明）
 
 - 用户已授权继续做保护SGIN评分能力的对照及语言反馈差异诊断。本次先做独立单变量实验：从原配方epoch1的完整last分叉，冻结全部SGIN参数（骨干、图网络、原评分头），只追加一轮epoch2。Qwen LoRA、双向桥、视觉提示及描述/分类模块继续训练，最终分数仍由原SGIN头输出。

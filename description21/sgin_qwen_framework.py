@@ -50,7 +50,8 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
                  interaction_mode='qformer', qformer_hidden_dim=256, qformer_layers=12,
                  qformer_heads=8, qformer_cross_attention_freq=2, qformer_dropout=.1,
                  visual_bridge=True, sgin_attr_weight=1., sgin_total_weight=.02,
-                 sgin_label_smoothing=.05, sgin_train_augmentation='none', freeze_sgin=False, **kwargs):
+                 sgin_label_smoothing=.05, sgin_train_augmentation='none', freeze_sgin=False,
+                 sgin_frozen_eval=False, **kwargs):
         super().__init__(**kwargs)
         # No independently fitted score head on Qwen hidden states.
         del self.score_head, self.total_score_head
@@ -65,6 +66,9 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
         # Immutable initialization baseline, evaluated on EXACTLY the same images.
         self.initial_sgin = copy.deepcopy(sgin_model).requires_grad_(False).eval()
         self.freeze_sgin = bool(freeze_sgin)
+        self.sgin_frozen_eval = bool(sgin_frozen_eval)
+        if self.sgin_frozen_eval and not self.freeze_sgin:
+            raise ValueError('SGIN固定eval模式要求冻结其全部参数')
         if self.freeze_sgin:
             self.sgin.requires_grad_(False)
         # Keep the original training augmentation and dropout schedule. BN
@@ -107,6 +111,8 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
             for layer in self.sgin.modules():
                 if isinstance(layer, nn.modules.batchnorm._BatchNorm):
                     layer.eval()
+            if getattr(self, 'sgin_frozen_eval', False):
+                self.sgin.eval()
         return self
 
     @staticmethod

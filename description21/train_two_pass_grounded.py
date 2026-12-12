@@ -876,7 +876,8 @@ def prepare_model(
                             sgin_total_weight=args.sgin_total_weight,
                             sgin_label_smoothing=args.sgin_label_smoothing,
                             sgin_train_augmentation=getattr(args, 'sgin_train_augmentation', 'none'),
-                            freeze_sgin=getattr(args, 'freeze_sgin', False))
+                            freeze_sgin=getattr(args, 'freeze_sgin', False),
+                            sgin_frozen_eval=getattr(args, 'sgin_frozen_eval', False))
     framework = framework_class(
         **sgin_options,
         vlm_model=base_model,
@@ -1161,6 +1162,7 @@ def evaluate_epoch(
     gen_eval_batches: int,
     max_new_tokens: int,
     prediction_records: Optional[List[Dict]] = None,
+    diagnostic_cache: Optional[List[Dict]] = None,
 ) -> Tuple[Dict[str, float], List[Dict[str, str]]]:
     """评估图片级评分和 Tag 级诊断；生成仅覆盖有限个 Tag 微批次。"""
     if tag_micro_batch_size <= 0:
@@ -1296,6 +1298,15 @@ def evaluate_epoch(
                     bag = all_tag_features[image_indices.to(all_tag_features.device) == i].float().mean(0)
                     language_image_vectors.append(bag.cpu().numpy())
                 prediction_records.append(record)
+        if diagnostic_cache is not None:
+            for i, key in enumerate(image_keys):
+                positions = (image_indices == i).nonzero(as_tuple=False).flatten().tolist()
+                diagnostic_cache.append({'image_key': str(key), 'tag_names': [str(tags[j]) for j in positions],
+                    'tag_features': all_tag_features[positions].detach().cpu(),
+                    'graph_nodes': evidence['score_nodes'][i].detach().float().cpu(),
+                    'gt_scores': gt_score_batch[i].tolist(), 'gt_total': float(gt_total_batch[i]),
+                    'matched_total': float(total_batch[i]),
+                    'matched_ordinal': score_output['ordinal_attributes'][i].cpu().tolist()})
         pred_scores.append(score_batch.float().cpu().numpy())
         pred_totals.append(total_batch.float().cpu().numpy())
         gt_scores.append(gt_score_batch.float().cpu().numpy())
@@ -1682,6 +1693,10 @@ def parse_args() -> argparse.Namespace:
                         help='冻结全部SGIN参数，保留原训练增强/Dropout及固定BN统计')
     parser.add_argument('--fork-freeze-sgin', action='store_true',
                         help='从完整断点分叉，仅改变SGIN参数是否冻结')
+    parser.add_argument('--sgin-frozen-eval', action='store_true', help='冻结SGIN并固定其eval模式，其他模块仍训练')
+    parser.add_argument('--fork-frozen-eval', action='store_true', help='从父断点分叉冻结SGIN eval对照')
+    parser.add_argument('--fork-text-scope', action='store_true', help='只允许确定性的负例文本范围修正数据分叉')
+    parser.add_argument('--feedback-counterfactuals', action='store_true', help='仅评估：缓存并错配语言证据，不训练或选模')
     parser.add_argument("--lambda-kd", type=float, default=0.2)
     parser.add_argument("--lambda-align", type=float, default=0.1)
     parser.add_argument("--tag-pos-weight-smoothing", type=float, default=1.0)
@@ -1730,6 +1745,14 @@ def main() -> None:
         raise ValueError('冻结SGIN分叉需要SGIN模式、完整断点及--freeze-sgin')
     if args.freeze_sgin and args.scoring_model != 'sgin':
         raise ValueError('--freeze-sgin只适用于SGIN评分模式')
+    if args.sgin_frozen_eval and not args.freeze_sgin:
+        raise ValueError('--sgin-frozen-eval需要--freeze-sgin')
+    if args.fork_frozen_eval and (not args.resume_checkpoint or not args.sgin_frozen_eval):
+        raise ValueError('固定专家模式分叉需要完整断点和--sgin-frozen-eval')
+    if args.fork_text_scope and not args.resume_checkpoint:
+        raise ValueError('文本范围修正分叉需要完整父断点')
+    if args.feedback_counterfactuals and (not args.eval_checkpoint or args.scoring_model != 'sgin'):
+        raise ValueError('语言证据错配仅支持SGIN checkpoint评估')
     if not math.isfinite(args.lambda_text) or args.lambda_text < 0:
         raise ValueError('--lambda-text 必须是有限的非负数')
     if args.teacher_cache is None:
@@ -1889,17 +1912,26 @@ def main() -> None:
         _init_swanlab(args, evaluation_dir)
         try:
             prediction_records = []
+            diagnostic_cache = [] if args.feedback_counterfactuals else None
             metrics, generations = evaluate_epoch(
                 model, val_loader, pass1_records, teacher_cache, device,
                 args.tag_micro_batch_size, args.max_val_batches,
                 args.gen_eval_batches, args.max_new_tokens,
                 prediction_records=prediction_records,
+                diagnostic_cache=diagnostic_cache,
             )
             with open(os.path.join(evaluation_dir, "evaluation.json"), "w", encoding="utf-8") as handle:
                 json.dump({"checkpoint": args.eval_checkpoint, "metrics": metrics,
                            "generations": generations, "scores": prediction_records,
                            "args": vars(args)}, handle, ensure_ascii=False, indent=2)
             _log_to_swanlab(metrics, step=1, prefix='evaluation')
+            if args.feedback_counterfactuals:
+                from semantic_counterfactuals import run_counterfactuals, save_counterfactuals
+                summary, diagnostic_predictions = run_counterfactuals(model, diagnostic_cache, device, args.seed)
+                save_counterfactuals(evaluation_dir, summary, diagnostic_predictions, diagnostic_cache)
+                for name, values in summary['conditions'].items():
+                    _log_to_swanlab(values, step=1, prefix='counterfactual/' + name)
+                print('[Counterfactuals] ' + json.dumps(summary['conditions']), flush=True)
             print(f"[Evaluation] RMSE={metrics['Val_Image_Total_RMSE']:.4f}; {evaluation_dir}")
         finally:
             _finish_swanlab()
@@ -1945,6 +1977,7 @@ def main() -> None:
           'effective_image_batch': args.batch_size * args.gradient_accumulation_steps,
           'optimizer_steps_per_epoch': batches_per_epoch,
           'sgin_frozen': args.freeze_sgin,
+          'sgin_frozen_eval': args.sgin_frozen_eval,
           'sgin_trainable_parameters': sum(p.numel() for p in model.sgin.parameters() if p.requires_grad) if args.scoring_model == 'sgin' else None,
           'sgin_batchnorm': 'frozen_running_statistics',
           'sgin_train_augmentation': args.sgin_train_augmentation,
@@ -1979,7 +2012,7 @@ def main() -> None:
                                                   "third_party/set_transformer/modules.py",
                                                    "third_party/set_transformer/models.py",
                                                     "sgin_qwen_framework.py", "SGIN/models/sgin_network.py",
-                                                  "query_bridges.py", "feedback_diagnostics.py", "third_party/lavis_qformer/Qformer.py",
+                                                  "query_bridges.py", "feedback_diagnostics.py", "text_scope_revision.py", "semantic_counterfactuals.py", "third_party/lavis_qformer/Qformer.py",
                                                     "third_party/lavis_qformer/UPSTREAM.json")},
                    "train_images": sorted(train_keys), "val_images": sorted(val_keys)},
                   file, ensure_ascii=False, indent=2)
@@ -2021,7 +2054,8 @@ def main() -> None:
             freeze_audit = {'parent_checkpoint': args.resume_checkpoint,
                             'before_sha256': sgin_state_digest(model), 'epochs': [],
                             'trainable_sgin_parameters': sum(p.numel() for p in model.sgin.parameters() if p.requires_grad),
-                            'training_dropout': 'preserved', 'batchnorm_running_statistics': 'frozen'}
+                            'training_dropout': 'disabled' if args.sgin_frozen_eval else 'preserved',
+                            'sgin_frozen_eval': args.sgin_frozen_eval, 'batchnorm_running_statistics': 'frozen'}
             if freeze_audit['trainable_sgin_parameters']:
                 raise RuntimeError('冻结实验仍存在可训练SGIN参数')
             with open(os.path.join(run_dir, 'sgin_freeze_audit.json'), 'w') as file:
