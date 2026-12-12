@@ -1,5 +1,9 @@
 # description21：SGIN 评分与 Qwen 缺陷描述
 
+2026-12-12 最新长程续训：[run_frozen_sgin_to_epoch10.ipynb](run_frozen_sgin_to_epoch10.ipynb)。用户已授权继续多轮实验，本次选择联合指标最高的冻结SGIN、保留训练Dropout分支，从其epoch2完整last恢复，累计跑到epoch10，追加epoch3—10。只延长目标，不改模型、002标注、lambda_text=1.0、lr、增强或冻结策略；完整恢复AdamW/constant调度/RNG，继承epoch2联合best=1.7015415183。保持Notebook同步与SwanLab在线，每轮验证及冻结哈希审计，按原联合规则选best；不保证更多轮次提升评分。
+
+每轮完整指标持续写入epoch_metrics.json，逐图分数和反馈诊断按epoch分开保留；完整结束后导出各轮JSON、epochs1_10_metrics.csv及epochs3_10_metrics.csv。前两轮来自历史断点，本次只新训3—10。固定eval及修正文案的两个单轮对照已结束且未改善评分，因此本次不从它们续接，原有所有结果继续保留。
+
 2026-12-12 新增 [run_supervision_mode_controls.ipynb](run_supervision_mode_controls.ipynb)：同步串行执行现有冻结best的语言上下文错配诊断，以及从原epoch1分别恢复的两个独立epoch2（冻结SGIN并固定eval；仅修正负例描述的否定范围）。不重写架构，不串接两个分支，不追加epoch3。保持SwanLab在线与原联合选模规则；失败或中断即停止后续阶段。
 
 `--fork-frozen-eval` 保留原AdamW分组与全部状态，仅按声明冻结SGIN并关闭其内部Dropout；图像增强、LoRA和交互模块仍训练。`--fork-text-scope` 严格核验003是002的确定性负例target_text修正，分数、标签、正例、图片与顺序不能变。数据版本由 [text_scope_revision.py](text_scope_revision.py) 生成，原002保留，生成文件不进Git。修正是规则约束，不等同新增专家标注。

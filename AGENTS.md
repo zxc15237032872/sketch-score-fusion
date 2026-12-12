@@ -2,6 +2,16 @@
 
 ## 用户确认的研究目标（2026-12-06）
 
+### 累计10轮续训授权（2026-12-12，最新用户明确说明）
+
+- 用户明确要求继续实验，可多跑几个epoch，例如10轮或更多。本次采用有边界的累计epoch10目标，从已有联合指标最高的“冻结SGIN且保留训练Dropout”分支epoch2完整last连续续训epoch3—10，追加8轮；不同时重跑所有分支，也不自动扩展到epoch11以上。此最新授权覆盖旧的“只追加一轮、不得自动追加训练”范围。
+- 专用Notebook为 `description21/run_frozen_sgin_to_epoch10.ipynb`，累计EPOCHS=10，断点 `/workspace/runs/description21/sgin_qwen_qformer_frozen_sgin_full_sgin_aligned_v2_f0_s42_resume_to_e2_20261212_084235_566b78/checkpoints/grounded_fold0_20261212_084255/last`。这是普通续训：freeze_sgin=True、sgin_frozen_eval=False，所有fork选项False，原002标注和lambda_text=1.0保持不变；不从固定eval或文本范围修正分支续接。
+- 恢复全部模型、1023项AdamW状态、constant调度、RNG和加载器状态。只延长累计目标，期望completed_epoch=2、next_epoch=3、global_step=134、option_changes={}。SGIN仍全部冻结，SGIN训练Dropout及first_point增强保留，BN运行统计固定；保持原分组、lr、损失、Fold0/seed42及有效batch16，每轮67次更新。不得重置优化器或重新从epoch1起训冒称连续训练。
+- Notebook正式单元同步执行、SwanLab在线。每轮保存完整验证指标、逐图评分和反馈诊断，校验SGIN参数及缓冲区哈希不变；best仅按五属性平均QWK＋总分SROCC更新，继承原epoch2的1.7015415183。历史权重和旧Notebook保留；完整结束导出epoch3—10各轮JSON、epochs1_10_metrics.csv和epochs3_10_metrics.csv。继承的epoch1/2不能标为本次新训练结果。
+- 延长训练只是测试更多优化步数是否有益，不保证指标上升，也不能据此自动声称图片对应语言语义有效。已知原配方epoch2—4下降，两个最新单轮对照也未改善评分；当前暂不修改架构、损失或数据来混淆时长对照。按以往实测每轮约3小时，追加8轮约一天，最终以实际日志为准。
+- 上个三阶段序列已于2026-12-12 19:39全部结束，最后阶段exit_code=0。固定eval分支epoch2平均QWK=0.7999929838、总分SROCC=0.8987657670、联合=1.6987587508、RMSE=3.9245119095、Tag F1=0.6248689453；其SGIN哈希训练前后完全一致。修正文案分支epoch2平均QWK=0.7980379952、总分SROCC=0.8915778562、联合=1.6896158513、RMSE=4.2704834938、Tag F1=0.6667860340；目录 `/workspace/runs/description21/sgin_text_scope_v3_f0_s42_resume_to_e2_20261212_163125_2fdbd2`，SwanLab `https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/yspgob30`。两条新分支best均继承原epoch1，但更早的冻结Dropout保留分支best仍是其epoch2，不能把局部分支best等同全局best。
+- 本节先记录新授权及计划，不等同已实际启动；下一步先读active_run.json和服务器断点，再执行新Notebook。启动后应补充真实运行路径、SwanLab链接及恢复证据，不得重复启动。
+
 ### 监督范围及专家模式对照授权（2026-12-12，最新）
 
 - 用户明确同意由助手继续安排此前诊断计划。本次范围为 `description21/run_supervision_mode_controls.ipynb` 内同步串行的三个阶段：现有冻结SGIN最佳epoch2的只读语言上下文错配诊断；原epoch1分叉、冻结SGIN并固定eval模式的一轮epoch2；同一原epoch1独立分叉、仅改负例描述范围的一轮epoch2。此授权覆盖旧记录的“不得自动追加其他消融”，但不授权更多轮次、权重扫描或直接重写架构。失败或中断即停止后续队列。
