@@ -15,20 +15,27 @@ _MUTABLE_OPTIONS = {
     'epochs', 'output_dir', 'no_swanlab', 'swanlab_project', 'swanlab_name',
     'selection_metric', 'resume_checkpoint', 'check_resume_only', 'eval_checkpoint',
     'no_save', 'verify_replay', 'check_training_protocol_only',
-    'fork_text_loss',
+    'fork_text_loss', 'fork_freeze_sgin',
 }
 
 
 def validate_resume_options(saved, current):
     """Changing model/data/loss/optimizer settings is a new experiment."""
-    saved = {'lambda_text': 1.0, **LEGACY_PROTOCOL_DEFAULTS, **saved}
-    current = {'lambda_text': 1.0, **LEGACY_PROTOCOL_DEFAULTS, **current}
+    saved = {'lambda_text': 1.0, 'freeze_sgin': False, **LEGACY_PROTOCOL_DEFAULTS, **saved}
+    current = {'lambda_text': 1.0, 'freeze_sgin': False, **LEGACY_PROTOCOL_DEFAULTS, **current}
     for options in (saved, current):
         if options['sgin_weight_decay'] is None:
             options['sgin_weight_decay'] = options.get('weight_decay')
     differences = [key for key, value in saved.items()
                    if key not in _MUTABLE_OPTIONS and current.get(key) != value]
     changes = {}
+    if current.get('fork_text_loss') and current.get('fork_freeze_sgin'):
+        raise ValueError('不能同时分叉文本权重和SGIN冻结策略')
+    if current.get('fork_freeze_sgin'):
+        if differences != ['freeze_sgin'] or saved['freeze_sgin'] or not current['freeze_sgin']:
+            raise ValueError('冻结SGIN分叉只允许freeze_sgin从False变为True：' + ', '.join(sorted(differences)))
+        changes['freeze_sgin'] = {'from': False, 'to': True}
+        differences.remove('freeze_sgin')
     if current.get('fork_text_loss'):
         if differences != ['lambda_text']:
             raise ValueError('文本权重分叉只允许 lambda_text 一项变化：' + ', '.join(sorted(differences)))
@@ -64,7 +71,7 @@ def prepare_resume(checkpoint, args, train_keys, val_keys, batches_per_epoch):
         raise ValueError(f'已完成 epoch {epoch}，--epochs 应填写更大的累计目标，例如 {epoch + 1}')
     option_changes = validate_resume_options(metadata['args'], vars(args))
     if option_changes and ('rng_state' not in trainer or trainer.get('data_generator_state') is None):
-        raise ValueError('公平文本权重对照需要保存完整随机状态的断点')
+        raise ValueError('公平分叉对照需要保存完整随机状态的断点')
 
     manifest = json.loads((path.parent / 'split_manifest.json').read_text(encoding='utf-8'))
     if set(manifest['train_images']) != set(train_keys) or set(manifest['val_images']) != set(val_keys):

@@ -1,5 +1,9 @@
 # description21：SGIN 评分与 Qwen 缺陷描述
 
+2026-12-12 新增冻结SGIN的对照：[run_frozen_sgin.ipynb](run_frozen_sgin.ipynb)。从原配方epoch1完整last恢复，只追加一轮epoch2，冻结SGIN骨干、图网络和原评分头；交互模块、Qwen LoRA及描述/缺陷模块继续更新。文本系数保持1.0，使用 `--freeze-sgin --fork-freeze-sgin`，普通续训仍拒绝改冻结策略。保留原训练增强/Dropout和固定BN统计，保留两组AdamW状态；冻结参数留在原组内，但grad=None，不参与优化或权重衰减。
+
+该Notebook同步训练并在线记录SwanLab，结束后导出 `epoch2_frozen_sgin_metrics.json`、`epoch2_frozen_sgin_comparison.csv`，以及 `sgin_freeze_audit.json`、`feedback_diagnostics_epoch2.json`。冻结审计校验SGIN所有参数和缓冲区哈希不变；诊断统计逐图评分修正、属性等级变化和图片间答案前语言表征的余弦差异，仅作描述性证据，不等同语言相关性的因果检验。保留原epoch1 best，仍按五属性平均QWK＋总分SROCC选模。
+
 2026-12-11 新增文本权重单变量对照 Notebook：[run_text_loss_02.ipynb](run_text_loss_02.ipynb)。从 `sgin_aligned_v2` epoch1 的完整 `last` 分叉，只将文本生成 CE 系数从1.0降至0.2，累计目标为2，只追加一轮epoch2；模型、评分损失、分类权重、优化器、调度和随机状态均保持一致。使用 `--lambda-text 0.2 --fork-text-loss` 明确记录分叉，普通续训仍拒绝改损失配置。默认系数1.0兼容历史实验，不改变原模型结构和参数分组。
 
 该 Notebook 在正式训练单元同步执行并在线记录 SwanLab，原四轮 Notebook 与结果保留。完成后在新运行根目录导出 `epoch2_text02_metrics.json`、`epoch2_text_loss_comparison.csv` 和 `comparison_sources.json`，与原系数1.0的epoch2逐项对照。继承的epoch1仍属于原配方；best继续按五属性平均QWK＋总分SROCC选择。`loss_text` 是未加权CE，`loss_text_weighted` 是乘系数后的CE，总训练损失降低本身不能证明评分改善。

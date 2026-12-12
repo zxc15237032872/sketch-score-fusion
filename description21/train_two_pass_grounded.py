@@ -53,6 +53,7 @@ from checkpoint_selection import QWK_KEY, SCORE_KEY, SELECTION_RULE, selection_s
 from training_resume import (capture_training_state, prepare_resume, restore_optimizer_scheduler,
                              restore_training_randomness, seed_resume_outputs)
 from training_protocol import accumulation_groups, optimizer_parameter_groups, optimizer_steps_per_epoch
+from feedback_diagnostics import feedback_summary, sgin_state_digest
 from pass1_grounding import GroundingRecord, load_grounding_records
 from sgin_teacher import (
     gather_grounded_two_pass_batch,
@@ -874,7 +875,8 @@ def prepare_model(
                             sgin_attr_weight=args.sgin_attr_weight,
                             sgin_total_weight=args.sgin_total_weight,
                             sgin_label_smoothing=args.sgin_label_smoothing,
-                            sgin_train_augmentation=getattr(args, 'sgin_train_augmentation', 'none'))
+                            sgin_train_augmentation=getattr(args, 'sgin_train_augmentation', 'none'),
+                            freeze_sgin=getattr(args, 'freeze_sgin', False))
     framework = framework_class(
         **sgin_options,
         vlm_model=base_model,
@@ -1134,6 +1136,9 @@ def train_epoch(
                             "images_seen": images_seen, "effective_batch_images": group_images}
             if len(optimizer.param_groups) > 1:
                 step_metrics['lr_sgin'] = used_learning_rates[1]
+            if getattr(model, 'freeze_sgin', False):
+                step_metrics['sgin_frozen'] = 1.
+                step_metrics['sgin_gradient_tensors'] = float(sum(p.grad is not None for p in model.sgin.parameters()))
             step_log_fn(step_metrics, step_offset + completed_steps)
     progress.close()
     if completed_steps == 0:
@@ -1169,6 +1174,7 @@ def evaluate_epoch(
     tag_logits, tag_targets = [], []
     all_tag_names: List[str] = []
     generations: List[Dict[str, str]] = []
+    language_image_vectors = []
     generated_microbatches = 0
     autocast_enabled = device.type == "cuda"
 
@@ -1283,6 +1289,12 @@ def evaluate_epoch(
                 if 'initial_total' in evidence:
                     record.update(initial_sgin_total=float(evidence['initial_total'][i]),
                                   unconditioned_sgin_total=float(evidence['base_total'][i]))
+                    hard_base = 1 + (evidence['base_logits'][i].float().clamp(-12., 12.).sigmoid() > .5).sum(-1)
+                    record.update(unconditioned_attributes_pred=evidence['base_attrs'][i].float().cpu().tolist(),
+                                  unconditioned_attributes_ordinal=hard_base.cpu().tolist(),
+                                  feedback_total_delta=float(total_batch[i] - evidence['base_total'][i]))
+                    bag = all_tag_features[image_indices.to(all_tag_features.device) == i].float().mean(0)
+                    language_image_vectors.append(bag.cpu().numpy())
                 prediction_records.append(record)
         pred_scores.append(score_batch.float().cpu().numpy())
         pred_totals.append(total_batch.float().cpu().numpy())
@@ -1342,6 +1354,9 @@ def evaluate_epoch(
         metrics["Val_Text_Char_ROUGE_L_F1"] = float(np.mean(text_scores))
         metrics["Val_Text_Samples"] = float(len(text_scores))
         metrics['Val_Text_Coverage'] = float(len(text_scores) / len(np.concatenate(tag_targets)))
+    if prediction_records is not None:
+        model.last_feedback_summary = feedback_summary(prediction_records, language_image_vectors)
+        metrics.update(model.last_feedback_summary['metrics'])
     model.train(was_training)
     return metrics, generations
 
@@ -1663,6 +1678,10 @@ def parse_args() -> argparse.Namespace:
                         help="文本生成 CE 系数；默认1保持历史训练行为")
     parser.add_argument("--fork-text-loss", action="store_true",
                         help="从完整断点另设对照，只允许改变文本损失系数")
+    parser.add_argument('--freeze-sgin', action='store_true',
+                        help='冻结全部SGIN参数，保留原训练增强/Dropout及固定BN统计')
+    parser.add_argument('--fork-freeze-sgin', action='store_true',
+                        help='从完整断点分叉，仅改变SGIN参数是否冻结')
     parser.add_argument("--lambda-kd", type=float, default=0.2)
     parser.add_argument("--lambda-align", type=float, default=0.1)
     parser.add_argument("--tag-pos-weight-smoothing", type=float, default=1.0)
@@ -1707,6 +1726,10 @@ def main() -> None:
         raise ValueError('check-resume-only 需要指定 resume-checkpoint')
     if args.fork_text_loss and (not args.resume_checkpoint or args.eval_checkpoint):
         raise ValueError('文本权重分叉必须指定完整 resume-checkpoint')
+    if args.fork_freeze_sgin and (not args.resume_checkpoint or not args.freeze_sgin or args.scoring_model != 'sgin'):
+        raise ValueError('冻结SGIN分叉需要SGIN模式、完整断点及--freeze-sgin')
+    if args.freeze_sgin and args.scoring_model != 'sgin':
+        raise ValueError('--freeze-sgin只适用于SGIN评分模式')
     if not math.isfinite(args.lambda_text) or args.lambda_text < 0:
         raise ValueError('--lambda-text 必须是有限的非负数')
     if args.teacher_cache is None:
@@ -1921,6 +1944,8 @@ def main() -> None:
           'gradient_accumulation_steps': args.gradient_accumulation_steps,
           'effective_image_batch': args.batch_size * args.gradient_accumulation_steps,
           'optimizer_steps_per_epoch': batches_per_epoch,
+          'sgin_frozen': args.freeze_sgin,
+          'sgin_trainable_parameters': sum(p.numel() for p in model.sgin.parameters() if p.requires_grad) if args.scoring_model == 'sgin' else None,
           'sgin_batchnorm': 'frozen_running_statistics',
           'sgin_train_augmentation': args.sgin_train_augmentation,
           'optimizer_groups': [{'lr': group['lr'], 'weight_decay': group['weight_decay']}
@@ -1954,7 +1979,7 @@ def main() -> None:
                                                   "third_party/set_transformer/modules.py",
                                                    "third_party/set_transformer/models.py",
                                                     "sgin_qwen_framework.py", "SGIN/models/sgin_network.py",
-                                                    "query_bridges.py", "third_party/lavis_qformer/Qformer.py",
+                                                  "query_bridges.py", "feedback_diagnostics.py", "third_party/lavis_qformer/Qformer.py",
                                                     "third_party/lavis_qformer/UPSTREAM.json")},
                    "train_images": sorted(train_keys), "val_images": sorted(val_keys)},
                   file, ensure_ascii=False, indent=2)
@@ -1991,6 +2016,17 @@ def main() -> None:
             with open(os.path.join(run_dir, 'resume_manifest.json'), 'w', encoding='utf-8') as file:
                 json.dump(resume_record, file, ensure_ascii=False, indent=2)
             print('[Resume] ' + json.dumps(resume_record, ensure_ascii=False), flush=True)
+        freeze_audit = None
+        if args.freeze_sgin:
+            freeze_audit = {'parent_checkpoint': args.resume_checkpoint,
+                            'before_sha256': sgin_state_digest(model), 'epochs': [],
+                            'trainable_sgin_parameters': sum(p.numel() for p in model.sgin.parameters() if p.requires_grad),
+                            'training_dropout': 'preserved', 'batchnorm_running_statistics': 'frozen'}
+            if freeze_audit['trainable_sgin_parameters']:
+                raise RuntimeError('冻结实验仍存在可训练SGIN参数')
+            with open(os.path.join(run_dir, 'sgin_freeze_audit.json'), 'w') as file:
+                json.dump(freeze_audit, file, indent=2)
+            print('[SGINFreeze] ' + json.dumps(freeze_audit), flush=True)
         for epoch in range(start_epoch, args.epochs + 1):
             train_losses, completed_steps = train_epoch(
                 model=model,
@@ -2030,6 +2066,16 @@ def main() -> None:
                 max_new_tokens=args.max_new_tokens,
                 prediction_records=prediction_records,
             )
+            if freeze_audit is not None:
+                after = sgin_state_digest(model)
+                unchanged = after == freeze_audit['before_sha256']
+                freeze_audit['epochs'].append({'epoch': epoch, 'after_sha256': after, 'unchanged': unchanged})
+                with open(os.path.join(run_dir, 'sgin_freeze_audit.json'), 'w') as file:
+                    json.dump(freeze_audit, file, indent=2)
+                if not unchanged:
+                    raise RuntimeError('冻结SGIN的参数或缓冲区发生变化')
+            with open(os.path.join(run_dir, f'feedback_diagnostics_epoch{epoch}.json'), 'w') as file:
+                json.dump(model.last_feedback_summary, file, indent=2)
             with open(os.path.join(run_dir, f'val_scores_epoch{epoch}.jsonl'), 'w', encoding='utf-8') as file:
                 for record in prediction_records:
                     file.write(json.dumps(record, ensure_ascii=False) + '\n')

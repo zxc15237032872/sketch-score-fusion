@@ -2,6 +2,15 @@
 
 ## 用户确认的研究目标（2026-12-06）
 
+### 冻结SGIN对照授权（2026-12-12，最新用户明确说明）
+
+- 用户已授权继续做保护SGIN评分能力的对照及语言反馈差异诊断。本次先做独立单变量实验：从原配方epoch1的完整last分叉，冻结全部SGIN参数（骨干、图网络、原评分头），只追加一轮epoch2。Qwen LoRA、双向桥、视觉提示及描述/分类模块继续训练，最终分数仍由原SGIN头输出。
+- 专用 Notebook 为 `description21/run_frozen_sgin.ipynb`，累计EPOCHS=2，`--freeze-sgin --fork-freeze-sgin`。文本CE保持原配方1.0，不从文本0.2分支续接；其他损失、优化超参数、Fold0/seed42、图片划分、增强和训练Dropout不变，BN统计继续固定。原AdamW分组及其全部状态保留，冻结参数grad=None，因此不会被AdamW或weight decay更新；不能重置交互模块的优化器状态。
+- 父断点仍为 `/workspace/runs/description21/sgin_qwen_qformer_full_sgin_aligned_v2_f0_s42_20261206_232148_f6d977/checkpoints/grounded_fold0_20261206_232207/last`；原epoch1 best及所有历史结果保留。继续Notebook同步训练和SwanLab在线，best仍按五属性平均QWK＋总分SROCC选择。
+- 每轮记录SGIN参数与缓冲区哈希（`sgin_freeze_audit.json`），变动即报错；step记录冻结标志和SGIN梯度张量数。验证保存逐图原始SGIN/交互后总分、属性及等级，并导出 `feedback_diagnostics_epoch2.json`（反馈修正分布、属性等级变化率、不同图片的答案前Tag上下文平均表征余弦统计）。这些统计不能单独证明语言语义有效或无效。
+- Notebook结束后导出 `epoch2_frozen_sgin_metrics.json`、`epoch2_frozen_sgin_comparison.csv`、冻结审计和反馈诊断。对照包括原epoch1、原配方epoch2；继承epoch1不属于冻结训练结果。不自动追加多轮或其他消融。
+- 上一次文本0.2分支已正常结束：epoch2平均QWK=0.8017260548、总分SROCC=0.8968727265、联合=1.6985987812、RMSE=3.9920918941，best仍为原epoch1（1.7012072994）。相较原epoch2仅轻微改善属性，未挽回总分；不能把文本权重过大当作已确认主因。
+
 ### 文本权重分叉对照授权（2026-12-11，最新用户明确说明）
 
 - 用户已授权立即从 `sgin_aligned_v2` epoch1 的原 `last` 分叉，仅将文本生成 CE 系数从1.0改为0.2，只追加一次 epoch2，与已有原配方 epoch2 比较。此实验不能从 epoch4 接着跑，也不重训 epoch1。

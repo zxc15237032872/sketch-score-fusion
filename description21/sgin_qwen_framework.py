@@ -50,7 +50,7 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
                  interaction_mode='qformer', qformer_hidden_dim=256, qformer_layers=12,
                  qformer_heads=8, qformer_cross_attention_freq=2, qformer_dropout=.1,
                  visual_bridge=True, sgin_attr_weight=1., sgin_total_weight=.02,
-                 sgin_label_smoothing=.05, sgin_train_augmentation='none', **kwargs):
+                 sgin_label_smoothing=.05, sgin_train_augmentation='none', freeze_sgin=False, **kwargs):
         super().__init__(**kwargs)
         # No independently fitted score head on Qwen hidden states.
         del self.score_head, self.total_score_head
@@ -64,6 +64,11 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
         self.sgin = sgin_model
         # Immutable initialization baseline, evaluated on EXACTLY the same images.
         self.initial_sgin = copy.deepcopy(sgin_model).requires_grad_(False).eval()
+        self.freeze_sgin = bool(freeze_sgin)
+        if self.freeze_sgin:
+            self.sgin.requires_grad_(False)
+        # Keep the original training augmentation and dropout schedule. BN
+        # statistics remain fixed below; eval predictions are deterministic.
         self.language_feedback = bool(language_feedback)
         self.baseline_loss_weight = float(baseline_loss_weight)
         self.sgin_attr_weight = float(sgin_attr_weight)

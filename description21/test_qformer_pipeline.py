@@ -21,11 +21,31 @@ from query_bridges import (QFormerGraphFeedback, QFormerVisualPrompt,
 from sgin_qwen_framework import SGINQwenCollaborativeFramework
 from test_research_pipeline import CausalVLM, ChatBuilder
 from test_sgin_qwen import SmallSGIN
+from feedback_diagnostics import sgin_state_digest
 
 torch.set_num_threads(1)
 
 
 class QFormerPipelineTests(unittest.TestCase):
+    def test_frozen_sgin_full_qformer_replay_updates_only_interaction(self):
+        model = self.model(freeze_sgin=True)
+        torch.nn.init.normal_(model.feedback.output_projection.weight, std=.02)
+        sample = {'image_name': 'image0.png', 'image_key': 'image0',
+                  'gt_scores': torch.tensor([2., 3., 4., 3., 2.]), 'gt_total_score': torch.tensor(82.),
+                  'tag_rows': [{'dimension': 'structure', 'tag': 'tag0', 'prompt': 'question',
+                                'target_text': 'answer', 'has_defect': 1.}]}
+        digest = sgin_state_digest(model)
+        before = model.feedback.output_projection.weight.detach().clone()
+        optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=.001)
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda _: 1.)
+        stats, steps = T.train_epoch(model, [T.collate_two_pass_images([sample])],
+            {'image0': GroundingRecord(text='summary', regions=())}, {}, optimizer, scheduler,
+            torch.device('cpu'), 2, 0, 1, {'tag0': 1.}, 'replay', 67, verify_replay=True)
+        self.assertEqual(steps, 1)
+        self.assertEqual(sgin_state_digest(model), digest)
+        self.assertTrue(all(p.grad is None for p in model.sgin.parameters()))
+        self.assertFalse(torch.equal(before, model.feedback.output_projection.weight))
+
     def setUp(self):
         torch.manual_seed(83)
         self.temp = TemporaryDirectory()

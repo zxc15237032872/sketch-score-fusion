@@ -17,6 +17,9 @@ from grounded_two_pass_framework import DummyTokenizer
 from pass1_grounding import GroundingRecord
 from sgin_qwen_framework import LanguageGraphFeedback, SGINQwenCollaborativeFramework
 from sgin_teacher import ATTR_ORDER
+from training_protocol import optimizer_parameter_groups
+from training_resume import capture_training_state, restore_optimizer_scheduler
+from feedback_diagnostics import sgin_state_digest, feedback_summary
 from test_research_pipeline import CausalVLM, ChatBuilder
 
 torch.set_num_threads(1)
@@ -49,6 +52,45 @@ class SmallSGIN(nn.Module):
 
 
 class SGINQwenTests(unittest.TestCase):
+    def test_freezing_preserves_adam_groups_and_scores_receive_bridge_gradients(self):
+        model = self.model()
+        torch.nn.init.normal_(model.feedback.projection[-1].weight, std=.02)
+        args = SimpleNamespace(scoring_model='sgin', lr=.001, sgin_lr=.001,
+                               weight_decay=.1, sgin_weight_decay=.1)
+        opt = torch.optim.AdamW(optimizer_parameter_groups(model, args))
+        scheduler = torch.optim.lr_scheduler.LambdaLR(opt, lambda _: 1.)
+        for group in opt.param_groups:
+            for p in group['params']:p.grad = torch.ones_like(p)
+        opt.step(); scheduler.step(); opt.zero_grad(set_to_none=True)
+        state = copy.deepcopy(capture_training_state(model, opt, scheduler, 1, 67))
+        model.freeze_sgin = True; model.sgin.requires_grad_(False)
+        other = torch.optim.AdamW(optimizer_parameter_groups(model, args))
+        other_scheduler = torch.optim.lr_scheduler.LambdaLR(other, lambda _: 1.)
+        restore_optimizer_scheduler({'trainer': state}, other, other_scheduler, model)
+        self.assertEqual(len(other.state), len(opt.state))
+        before = sgin_state_digest(model)
+        model.train()
+        evidence = model.prepare_sgin_evidence(['image0.png'], torch.device('cpu'))
+        features = torch.randn(2, 12, requires_grad=True)
+        loss, *_ = model.compute_image_score_loss(features, torch.zeros(2, dtype=torch.long), 1,
+            torch.tensor([[2., 3., 4., 3., 2.]]), torch.tensor([82.]), score_evidence=evidence)
+        loss.backward()
+        self.assertTrue(all(p.grad is None for p in model.sgin.parameters()))
+        self.assertGreater(float(features.grad.abs().sum()), 0)
+        bridge_before = model.feedback.projection[-1].weight.detach().clone()
+        other.step()
+        self.assertEqual(sgin_state_digest(model), before)
+        self.assertFalse(torch.equal(bridge_before, model.feedback.projection[-1].weight))
+
+    def test_feedback_diagnostics_distinguish_constant_and_image_specific_changes(self):
+        rows = [{'total_pred': 80. + i + delta, 'unconditioned_sgin_total': 80. + i}
+                for i, delta in enumerate([-.1, -.1, -.1])]
+        result = feedback_summary(rows, [[1., 0.], [1., 0.], [0., 1.]])['metrics']
+        self.assertAlmostEqual(result['Val_Feedback_Total_Delta_Std'], 0.)
+        self.assertAlmostEqual(result['Val_Language_Image_Cosine_Mean'], 1 / 3)
+        rows[0]['total_pred'] += 1.
+        self.assertGreater(feedback_summary(rows)['metrics']['Val_Feedback_Total_Delta_Std'], .4)
+
     def test_text_weight_scales_only_language_gradient(self):
         model = self.model(lambda_text=.2)
         self.assertEqual(model.loss_module.lambda_text, .2)
