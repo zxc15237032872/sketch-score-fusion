@@ -43,7 +43,10 @@ def main():
             assert torch.equal(state[name], expected), 'Loaded tensor differs: '+name
             covered.add(name)
     missing_parameters = sorted(set(dict(model.backbone.named_parameters())) - covered)
-    assert not missing_parameters, missing_parameters
+    # SGIN.encode_image calls conv1/layer1..4 directly. The torchvision fc
+    # classifier remains in the state dict for compatibility but is never used.
+    missing_feature_parameters = [name for name in missing_parameters if not name.startswith('fc.')]
+    assert not missing_feature_parameters, missing_feature_parameters
     all_frame, targets = load_image_score_targets(args.all_csv)
     rows = load_tag_rows(args.tag_csv, targets)
     train, val = select_fold_image_keys(all_frame, set(rows.image_key), 0, 42, False, 100)
@@ -63,7 +66,10 @@ def main():
                   ssl_backbone=str(args.ssl_backbone), ssl_sha256=sha(args.ssl_backbone),
                   matched_backbone_tensors=matched, total_backbone_tensors=total,
                   loaded_tensors_verified=len(covered), missing_backbone_parameters=missing_parameters,
-                  missing_backbone_buffers=sorted(set(state)-covered), rgb_to_gray_mean=channel_mean,
+                  missing_feature_parameters=missing_feature_parameters,
+                  unused_classifier_missing=[name for name in missing_parameters if name.startswith('fc.')],
+                  missing_backbone_buffers=sorted(set(dict(model.backbone.named_buffers()))-covered),
+                  rgb_to_gray_mean=channel_mean,
                   non_backbone_unchanged=True, scoring_heads_from_constructor=True,
                   full_sgin_checkpoint_loaded=False, train_images=len(train), val_images=len(val),
                   exact_split_matches_reference=True, reference_split=args.reference_split,
