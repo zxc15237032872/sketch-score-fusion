@@ -7,7 +7,10 @@
 - 本次实现选择：仅SSL骨干初始化，图网络及原评分头从构造初始化学习，SGIN全10轮可训练，lr=5e-5（原第一点从骨干起训设置），桥/LoRA lr=8e-5；BN运行统计固定，保留first_point增强。该设置已向用户说明；相较旧专家主线还改变冻结日程和SGIN学习率，不能称为只改变初始化的严格单变量消融。
 - 保持Fold0/seed42、原002标注、图片划分、完整A/B桥、原评分与分类损失、lambda_text=1、物理图片batch1和累积16；每轮67次更新，constant调度、warmup=0，最终评分仍由原SGIN头输出。Notebook同步运行，SwanLab在线，best仍按五属性平均QWK＋总分SROCC选择。
 - audit_sketchsiam_initialization.py只读检查SSL实际匹配、非骨干状态不被加载覆盖、图网络和评分头来自构造初始化，并核对原Fold0图片名单与CSV哈希。预检随机种子顺序不等同完整Qwen装配时的顺序，不据预检哈希冒称实际新评分头张量完全相同。
-- 当前记录仅为配置与授权；实际启动证据须读取/app/trained_models/description21/active_run.json及Notebook，不重复启动，不冒称已训练或已收敛。
+- 实际运行状态以/app/trained_models/description21/active_run.json及Notebook为准；先核实状态，不重复启动，不把启动记录等同已完成或已收敛。
+- 已于2026-12-15 20:43:45（北京时间）通过专用Notebook第13单元实际启动，运行目录/app/trained_models/description21/sgin_qwen_qformer_sketchsiam_full_train10_full_sgin_aligned_v2_f0_s42_20261215_204345_443809，PID28209，execution_mode=notebook，日志train.log。checkpoint目录checkpoints/grounded_fold0_20261215_204404；SwanLab在线https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/gbyb6p9j，实际实现提交6adee28。
+- 启动预检通过：SSL SHA256=c7a591ae959a69bf28a5e2aee2169a8f0b85d61837b3d78a071cfd75b83c0d9b，318/320张量加载一致；缺失fc.weight/fc.bias是未参与SGIN前向的ResNet分类器，实际使用的骨干参数无缺失；本文件已为灰度首层，无需本次RGB均值转换。非骨干状态未被加载覆盖，训练／验证名单和CSV哈希与旧主线相同。
+- 实际启动日志确认SGIN可训练参数39593917、freeze_sgin=False、lr5e-5／桥8e-5、每轮67次更新、constant调度warmup0，已进入epoch1。此条仅是启动证据，不代表整轮或10轮已完成；后续先查新根目录的active_run.json、result.json与epoch_metrics.json。原始预检和启动协议已复制到运行目录；/workspace/trained_models为/app/trained_models的Jupyter查看快捷链接，并非把产物写回/workspace。
 
 ## 第二点定位与描述监督澄清（2026-12-15，用户最新确认）
 

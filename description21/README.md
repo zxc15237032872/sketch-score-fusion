@@ -1839,3 +1839,5 @@ python train_two_pass_baseline.py
 本次仅加载 `/workspace/ckpt/resnet50_sketch_epoch100.pth` 的 ResNet50 骨干，图网络和原生评分头重新学习；不恢复完整专家或旧断点。SGIN全10轮可训练、lr=5e-5，桥/LoRA lr=8e-5，BN统计继续固定，Fold0/seed42、原002标注、有效batch16、增强和原损失保持。相较旧专家主线，冻结日程与SGIN学习率也改变，因此是独立起训试验，不是严格单变量初始化消融；10轮不保证新评分头已收敛。
 
 预检验证SSL加载和完整图片划分；正式单元同步运行并在线记录SwanLab。每轮实时保存 `epoch_metrics.json`、`val_scores_epochN.jsonl` 及完整best/last断点；结束后导出10份 `epochN_metrics.json` 和 `epochs1_10_metrics.csv`。best继续按五属性平均QWK＋总分SROCC选择。断线后先读取新根目录的active_run.json，不重复启动。
+
+本次已于北京时间2026-12-15 20:43在专用Notebook启动，实际目录为 `/app/trained_models/description21/sgin_qwen_qformer_sketchsiam_full_train10_full_sgin_aligned_v2_f0_s42_20261215_204345_443809`，SwanLab实验为 `https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/gbyb6p9j`。这是实际启动记录，不能视为10轮完成；先读取该目录和新根目录active_run.json。Jupyter中 `/workspace/trained_models` 只是指向 `/app/trained_models` 的查看快捷链接。
