@@ -1,5 +1,22 @@
 # description21 项目长期约束
 
+## SketchSiam起训10轮与产物目录（2026-12-15，最新授权）
+
+- 用户明确要求用resnet50_sketch_epoch100.pth开展独立10轮试验，并保留每个epoch的指标。本次使用description21/run_sketchsiam_to_epoch10.ipynb，从epoch1新起训到epoch10，不恢复任何完整SGIN专家或旧best/last，不追加epoch11。
+- 用户明确要求今后训练产物放在/app/trained_models；本项目新运行根目录为/app/trained_models/description21。已有/workspace/runs/description21历史实验及其只读查询路径保留，不迁移、不覆盖。每次先核对新目录可写与实际可用空间，逐轮保留指标、逐图预测、日志和完整best/last断点。
+- 本次实现选择：仅SSL骨干初始化，图网络及原评分头从构造初始化学习，SGIN全10轮可训练，lr=5e-5（原第一点从骨干起训设置），桥/LoRA lr=8e-5；BN运行统计固定，保留first_point增强。该设置已向用户说明；相较旧专家主线还改变冻结日程和SGIN学习率，不能称为只改变初始化的严格单变量消融。
+- 保持Fold0/seed42、原002标注、图片划分、完整A/B桥、原评分与分类损失、lambda_text=1、物理图片batch1和累积16；每轮67次更新，constant调度、warmup=0，最终评分仍由原SGIN头输出。Notebook同步运行，SwanLab在线，best仍按五属性平均QWK＋总分SROCC选择。
+- audit_sketchsiam_initialization.py只读检查SSL实际匹配、非骨干状态不被加载覆盖、图网络和评分头来自构造初始化，并核对原Fold0图片名单与CSV哈希。预检随机种子顺序不等同完整Qwen装配时的顺序，不据预检哈希冒称实际新评分头张量完全相同。
+- 当前记录仅为配置与授权；实际启动证据须读取/app/trained_models/description21/active_run.json及Notebook，不重复启动，不冒称已训练或已收敛。
+
+## 第二点定位与描述监督澄清（2026-12-15，用户最新确认）
+
+- 第二点保留SGIN最终评分，新增“缺陷识别与辅助文字描述”。可信缺陷标注为25类逐图有／无标签，没有位置、程度等细节标注；target_text是依据标签生成的训练目标，不能当作逐图专家标准描述。
+- Tag classifier (aux.) 对应tag_defect_head，输入融合视觉证据。其F1、Macro F1和AP支撑缺陷识别效果，不直接证明Qwen自由生成文字正确。Qwen描述作为辅助说明，不强制以ROUGE／BERTScore与合成参考文本相似度作为描述质量主证据。
+- 用户选择展示时仅保留分类头预测有缺陷的Tag及对应文字；以预测值筛选，不用真实标签。完全重复句可以合并展示，但保留Tag对应关系和未处理原文。全部25类仍参与分类指标计算，不能删除预测负例后丢失漏检。
+- 分类筛选、加Tag标题或去重不能保证描述与Tag一致；保留矛盾和泛泛输出的失败案例，不擅自改写成正确解释，也不对无标注的细节作准确性结论。
+- epoch10已完成10张随机验证图、250条原始生成，分数逐图回放一致，SGIN哈希不变；目录/workspace/runs/description21/epoch10_cases_20261215。当前原始PDF展示全部Tag；仅预测缺陷的筛选展示是已确定的后处理方案，尚未实现。后续修改展示无需因此重训。两次语义评价因模型下载失败而结束，没有可报告的语义F1结果；用户随后改用上述任务定位，不能冒称语义评价已完成。
+
 ## 用户确认的研究目标（2026-12-06）
 
 ### 累计10轮续训授权（2026-12-12，最新用户明确说明）

@@ -1831,3 +1831,11 @@ python train_two_pass_baseline.py
 当前 Notebook 已填原第1轮的 last 路径，累计目标 EPOCHS=2；第5节只做续训核对，第6节才开始真实训练。入口恢复完整 SGIN、冻结初始化快照、双向查询桥、Qwen LoRA、优化器和原调度器；新实验记录继承第1轮指标，并在新的 SwanLab 实验中补记已保存的 epoch 汇总，逐步训练日志从原 global_step 之后继续。
 
 旧第1轮没有 RNG 状态，续训会重设随机源并恢复数据轮序，不能保证 dropout 与未中断运行逐步一致。之后保存的 checkpoint 包含 RNG、数据 generator、累计步数和参数顺序。原数据、权重和第1轮结果保留；新结果另存目录，先独立复制历史 best，再按五属性平均 QWK + 总分 SROCC 更新。
+
+## 2026-12-15：SketchSiam骨干初始化的独立10轮试验
+
+专用入口为 `run_sketchsiam_to_epoch10.ipynb`，新训练产物统一写入 `/app/trained_models/description21`。原 `/workspace/runs/description21` 的历史权重、日志和查询路径保留；旧实验 Notebook 不批量重写。
+
+本次仅加载 `/workspace/ckpt/resnet50_sketch_epoch100.pth` 的 ResNet50 骨干，图网络和原生评分头重新学习；不恢复完整专家或旧断点。SGIN全10轮可训练、lr=5e-5，桥/LoRA lr=8e-5，BN统计继续固定，Fold0/seed42、原002标注、有效batch16、增强和原损失保持。相较旧专家主线，冻结日程与SGIN学习率也改变，因此是独立起训试验，不是严格单变量初始化消融；10轮不保证新评分头已收敛。
+
+预检验证SSL加载和完整图片划分；正式单元同步运行并在线记录SwanLab。每轮实时保存 `epoch_metrics.json`、`val_scores_epochN.jsonl` 及完整best/last断点；结束后导出10份 `epochN_metrics.json` 和 `epochs1_10_metrics.csv`。best继续按五属性平均QWK＋总分SROCC选择。断线后先读取新根目录的active_run.json，不重复启动。
