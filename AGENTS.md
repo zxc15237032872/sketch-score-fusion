@@ -1,5 +1,13 @@
 # description21 项目长期约束
 
+## 消融Notebook准备（2026-12-17；尚未启动）
+
+- 用户要求在现有试验运行期间准备后续消融Notebook，尽量写齐可用变体，每个实验累计最多10轮。此请求授权代码准备，不授权立即启动消融队列，不中断或重复启动当前SketchSiam试验。
+- 新入口为`description21/run_ablation_experiments.ipynb`，计划和同步串行执行器为`ablation_experiments.py`；提供13种方案，默认full、去A、去B、去A/B四组，其余为patch关系、评分梯度回传、三个损失项、残差结构替换与三种冻结日程比较。区分模块消融、结构替换和训练策略比较，不能称全部为严格单模块删除。
+- 默认公平主线采用完整SGIN专家初始化、SGIN lr1e-5，第1轮SGIN可训练，第2—10轮冻结（不是后续解冻），固定BN统计但保留训练Dropout；每个变体从同一专家独立开始，第2阶段只恢复本变体自己的epoch1完整last并声明冻结分叉，保留模型/AdamW/constant调度/RNG/加载器状态。当前SketchSiam分支则全10轮可训练、lr5e-5，不能混为同一冻结日程或只初始化不同的消融。
+- Notebook中明确选择SELECTED与累计EPOCHS（1—10）；默认4组各10轮共40轮。只在用户执行正式训练单元后运行，必须SwanLab在线、Notebook同步、全量验证、每阶段核查资源哈希/划分/可写目录/可用空间，并拒绝与当前或历史根目录内未结束任务并行。任一阶段失败/中断即停止；同名历史序列不静默覆盖、失败不自动从头重跑。
+- 新产物仍放`/app/trained_models/description21`，序列汇总在`ablation_suites/<SUITE_NAME>`。保留逐轮指标/逐图预测/日志/best/last，额外导出固定累计目标轮与评分联合best两种表；best唯一规则不变。去掉B仍有图像摘要和分类视觉证据，去掉A/B不是纯SGIN；去掉Tag BCE的分类头没有直接标签监督，须如实解释F1；Tag F1不能当成生成文字质量。
+
 ## SketchSiam起训10轮与产物目录（2026-12-15，最新授权）
 
 - 用户明确要求用resnet50_sketch_epoch100.pth开展独立10轮试验，并保留每个epoch的指标。本次使用description21/run_sketchsiam_to_epoch10.ipynb，从epoch1新起训到epoch10，不恢复任何完整SGIN专家或旧best/last，不追加epoch11。

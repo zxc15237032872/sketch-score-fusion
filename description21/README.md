@@ -1,5 +1,11 @@
 # description21：SGIN 评分与 Qwen 缺陷描述
 
+2026-12-17 新增可重复使用的消融入口：[run_ablation_experiments.ipynb](run_ablation_experiments.ipynb)，配置与串行执行代码在 [ablation_experiments.py](ablation_experiments.py)。目前只准备代码，未启动任何消融，不影响正在运行的SketchSiam实验。Notebook提供13种方案，默认选中full、去A桥、去B桥、去A/B桥；其他包括patch关系、评分梯度回传、文本CE/Tag BCE/未交互评分辅助项、残差结构替换及3种SGIN日程对照。不是所有方案都属于单模块删除，具体改动边界在Notebook中列明。
+
+每个实验累计最多10轮。默认从同一完整SGIN专家独立初始化，第1轮训练SGIN，再恢复本变体自己的完整last，冻结SGIN训练第2—10轮；保留Dropout、固定BN运行统计。**先训练后冻结，不是后续解冻。** 当前SketchSiam骨干初始化实验全10轮训练SGIN，与该专家主线不同，不能作为仅改变初始化的严格单变量消融。所有变体保持原SGIN头最终评分、Fold0/seed42、002标注、batch1×累积16、SGIN lr1e-5/桥lr8e-5、constant调度/warmup0及在线SwanLab，命名的损失/日程变体只作明确声明的变化。
+
+后续使用时修改Notebook的`SELECTED`，默认`EPOCHS=10`，依次预检后执行“正式运行”单元即可同步串行运行；默认4组共40轮，不是整套共10轮。当前训练未结束、旧任务退出状态未确认、资源哈希变化或空间不足时拒绝启动；任一阶段失败/中断立即停止后续队列。同名完成序列不会重复训练，失败序列也不会静默从头重跑。原始训练目录、逐图预测、完整best/last与日志位于`/app/trained_models/description21/`；序列汇总位于其`ablation_suites/<SUITE_NAME>/`，分别导出每轮JSON/CSV、固定目标轮对比及五属性平均QWK＋总分SROCC选出的best对比，不能用最高F1替换评分best。每轮生成样例仅供检查，Tag F1/AP不等同于自由文字生成质量。
+
 2026-12-12 最新长程续训：[run_frozen_sgin_to_epoch10.ipynb](run_frozen_sgin_to_epoch10.ipynb)。用户已授权继续多轮实验，本次选择联合指标最高的冻结SGIN、保留训练Dropout分支，从其epoch2完整last恢复，累计跑到epoch10，追加epoch3—10。只延长目标，不改模型、002标注、lambda_text=1.0、lr、增强或冻结策略；完整恢复AdamW/constant调度/RNG，继承epoch2联合best=1.7015415183。保持Notebook同步与SwanLab在线，每轮验证及冻结哈希审计，按原联合规则选best；不保证更多轮次提升评分。
 
 每轮完整指标持续写入epoch_metrics.json，逐图分数和反馈诊断按epoch分开保留；完整结束后导出各轮JSON、epochs1_10_metrics.csv及epochs3_10_metrics.csv。前两轮来自历史断点，本次只新训3—10。固定eval及修正文案的两个单轮对照已结束且未改善评分，因此本次不从它们续接，原有所有结果继续保留。
