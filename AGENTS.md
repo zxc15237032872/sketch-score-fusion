@@ -1,6 +1,6 @@
 # description21 项目长期约束
 
-## 仅冻结ResNet续训授权（2026-12-17；本节为新授权，尚未启动）
+## 仅冻结ResNet续训（2026-12-17，已实际启动）
 
 - 用户明确要求试验“冻结ResNet、图卷积继续训练”，接续此前同一epoch1断点对照的讨论，累计目标采用epoch10：继承旧专家主线已完成的epoch1，新训练epoch2—10共9轮，不重训epoch1、不追加epoch11。用户末句“如果”未写完，已异步询问是否有补充限制；在等待期间准备代码，若有补充及时遵循。
 - 专用Notebook为`description21/run_frozen_resnet_to_epoch10.ipynb`。父断点是`/workspace/runs/description21/sgin_qwen_qformer_full_sgin_aligned_v2_f0_s42_20261206_232148_f6d977/checkpoints/grounded_fold0_20261206_232207/last`，不是SketchSiam起训分支，也不从旧冻结SGIN的epoch10续接。
@@ -8,7 +8,9 @@
 - 保持完整专家初始化、原002标注、Fold0/seed42、batch1×累积16、每轮67次更新、SGIN非骨干lr1e-5/桥lr8e-5、文本CE系数1及其余损失。完整恢复模型、原两组AdamW所有状态和参数顺序、constant调度、RNG及加载器状态；预检应确认epoch1/step67、1023项AdamW状态，唯一声明配置变化为骨干冻结。
 - 已核实父断点保存的原始`warmup_ratio=0.01`，实际`scheduler_warmup_steps=0`、`scheduler_total_steps=67`。新Notebook必须保留原始ratio0.01并恢复实际调度状态，不能因为实际warmup为0步就把ratio改成0而冒充唯一配置变化。首次只读预检因通用模板ratio0触发保护，未启动训练；已据实际父参数修正。
 - 所有训练必须在专用Notebook正式单元同步执行、SwanLab在线；产物放`/app/trained_models/description21`，每轮保留指标、逐图评分及反馈诊断，best唯一规则仍为五属性平均QWK＋总分SROCC。`sgin_backbone_freeze_audit.json`核验ResNet参数及缓冲区哈希不变，记录GCN与评分头哈希变化；每步要求骨干梯度张量0、图卷积与原评分头收到梯度。新试验不同时启动13组消融队列。
-- 此条仅记录授权和准备；实际启动后另补运行目录、PID、SwanLab与实现提交。先检查active_run.json及旧任务状态，不重复启动。
+- 已于2026-12-17 09:12:28（北京时间）通过专用Notebook正式单元13实际启动，运行目录`/app/trained_models/description21/sgin_qwen_qformer_resnet_frozen_full_sgin_aligned_v2_f0_s42_resume_to_e10_20261217_091228_b77deb`，PID31661，execution_mode=notebook，日志train.log；checkpoint目录`checkpoints/grounded_fold0_20261217_091248`。SwanLab在线`https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/nvhzby5j`，实际实现提交`976a7c4`。后续先读该目录及active_run.json，不重复启动。
+- 启动日志确认completed_epoch1、next_epoch2、target_epoch10、global_step67，恢复1023项AdamW状态、rng_restored=true，唯一option_changes为freeze_sgin_backbone False→True。SGIN可训练参数14043157，ResNet可训练参数0，GCN可训练参数656640，原评分头可训练参数793365。SGIN训练Dropout保留，BN运行统计固定；原SGIN完整起始SHA256仍为`e2fe15ff6c899d5fc4c3d81d7cb03a4900ed9260f5c8f30a0c72392a352b06fc`，ResNet起始SHA256为`1c95071a26ab254507fc164ac0a8bd45cb7e9a3892871a34d54a13084e645600`。
+- 此处只记录启动与进入epoch2的证据，不表示新增9轮已完成或已有新验证结果。新的逐轮指标以本次epoch_metrics.json为准；继承的epoch1属于原配方。
 
 ## SketchSiam十轮完成核实（2026-12-17 08:32只读查询）
 
