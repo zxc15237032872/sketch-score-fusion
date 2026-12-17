@@ -6,6 +6,7 @@
 - 专用Notebook为`description21/run_frozen_resnet_to_epoch10.ipynb`。父断点是`/workspace/runs/description21/sgin_qwen_qformer_full_sgin_aligned_v2_f0_s42_20261206_232148_f6d977/checkpoints/grounded_fold0_20261206_232207/last`，不是SketchSiam起训分支，也不从旧冻结SGIN的epoch10续接。
 - 使用`--freeze-sgin-backbone --fork-freeze-sgin-backbone`，仅将`freeze_sgin_backbone`从False改成True；`freeze_sgin=False`、`sgin_frozen_eval=False`。只冻结`sgin.backbone`的所有参数，SGIN特征融合、属性模块、GCN、五属性头和总分头保持可训练；A/B桥、Qwen LoRA与Tag分类头继续更新。保留SGIN训练Dropout及first_point增强，全部BN运行统计继续固定。
 - 保持完整专家初始化、原002标注、Fold0/seed42、batch1×累积16、每轮67次更新、SGIN非骨干lr1e-5/桥lr8e-5、文本CE系数1及其余损失。完整恢复模型、原两组AdamW所有状态和参数顺序、constant调度、RNG及加载器状态；预检应确认epoch1/step67、1023项AdamW状态，唯一声明配置变化为骨干冻结。
+- 已核实父断点保存的原始`warmup_ratio=0.01`，实际`scheduler_warmup_steps=0`、`scheduler_total_steps=67`。新Notebook必须保留原始ratio0.01并恢复实际调度状态，不能因为实际warmup为0步就把ratio改成0而冒充唯一配置变化。首次只读预检因通用模板ratio0触发保护，未启动训练；已据实际父参数修正。
 - 所有训练必须在专用Notebook正式单元同步执行、SwanLab在线；产物放`/app/trained_models/description21`，每轮保留指标、逐图评分及反馈诊断，best唯一规则仍为五属性平均QWK＋总分SROCC。`sgin_backbone_freeze_audit.json`核验ResNet参数及缓冲区哈希不变，记录GCN与评分头哈希变化；每步要求骨干梯度张量0、图卷积与原评分头收到梯度。新试验不同时启动13组消融队列。
 - 此条仅记录授权和准备；实际启动后另补运行目录、PID、SwanLab与实现提交。先检查active_run.json及旧任务状态，不重复启动。
 

@@ -37,6 +37,14 @@ class BackboneFreezeOptionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_resume_options({**self.saved, 'freeze_sgin': True}, self.current)
 
+    def test_saved_warmup_ratio_is_preserved_even_when_effective_steps_are_zero(self):
+        saved = {**self.saved, 'warmup_ratio': .01}
+        current = {**self.current, 'warmup_ratio': .01}
+        self.assertEqual(validate_resume_options(saved, current),
+                         {'freeze_sgin_backbone': {'from': False, 'to': True}})
+        with self.assertRaises(ValueError):
+            validate_resume_options(saved, {**current, 'warmup_ratio': 0.})
+
 
 if __name__ == '__main__':
     unittest.main()
