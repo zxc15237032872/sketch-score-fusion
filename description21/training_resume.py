@@ -16,24 +16,36 @@ _MUTABLE_OPTIONS = {
     'selection_metric', 'resume_checkpoint', 'check_resume_only', 'eval_checkpoint',
     'no_save', 'verify_replay', 'check_training_protocol_only',
     'fork_text_loss', 'fork_freeze_sgin', 'fork_frozen_eval', 'fork_text_scope',
-    'feedback_counterfactuals',
+    'feedback_counterfactuals', 'fork_freeze_sgin_backbone',
 }
 
 
 def validate_resume_options(saved, current):
     """Changing model/data/loss/optimizer settings is a new experiment."""
-    defaults = {'lambda_text': 1.0, 'freeze_sgin': False, 'sgin_frozen_eval': False}
+    defaults = {'lambda_text': 1.0, 'freeze_sgin': False, 'sgin_frozen_eval': False,
+                'freeze_sgin_backbone': False}
     saved = {**defaults, **LEGACY_PROTOCOL_DEFAULTS, **saved}
     current = {**defaults, **LEGACY_PROTOCOL_DEFAULTS, **current}
     for options in (saved, current):
+        if options['freeze_sgin'] and options['freeze_sgin_backbone']:
+            raise ValueError('冻结整个SGIN与只冻结ResNet互斥')
+        if options['sgin_frozen_eval'] and options['freeze_sgin_backbone']:
+            raise ValueError('只冻结ResNet时保留非骨干SGIN训练模式')
         if options['sgin_weight_decay'] is None:
             options['sgin_weight_decay'] = options.get('weight_decay')
     differences = [key for key, value in saved.items()
                    if key not in _MUTABLE_OPTIONS and current.get(key) != value]
     changes = {}
-    forks = ('fork_text_loss', 'fork_freeze_sgin', 'fork_frozen_eval', 'fork_text_scope')
+    forks = ('fork_text_loss', 'fork_freeze_sgin', 'fork_frozen_eval', 'fork_text_scope',
+             'fork_freeze_sgin_backbone')
     if sum(bool(current.get(k)) for k in forks) > 1:
         raise ValueError('一次只能执行一种已声明的分叉对照')
+    if current.get('fork_freeze_sgin_backbone'):
+        if (differences != ['freeze_sgin_backbone'] or saved['freeze_sgin_backbone']
+                or not current['freeze_sgin_backbone'] or current['freeze_sgin']):
+            raise ValueError('只冻结ResNet分叉只允许freeze_sgin_backbone从False变为True')
+        changes['freeze_sgin_backbone'] = {'from': False, 'to': True}
+        differences = []
     if current.get('fork_frozen_eval'):
         allowed = {'sgin_frozen_eval'} | ({'freeze_sgin'} if not saved['freeze_sgin'] else set())
         if set(differences) != allowed or not current['freeze_sgin'] or not current['sgin_frozen_eval']:

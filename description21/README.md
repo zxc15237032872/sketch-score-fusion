@@ -1,5 +1,9 @@
 # description21：SGIN 评分与 Qwen 缺陷描述
 
+2026-12-17 新授权对照：[run_frozen_resnet_to_epoch10.ipynb](run_frozen_resnet_to_epoch10.ipynb)。从旧完整专家主线的epoch1完整last恢复，继承epoch1，新训练epoch2—10；仅冻结ResNet骨干，SGIN融合/属性/GCN/原评分头继续训练。使用`--freeze-sgin-backbone --fork-freeze-sgin-backbone`，与冻结整个SGIN互斥；普通续训禁止悄悄改变此范围。保留全部原AdamW组及状态、constant调度、RNG、Fold0/seed42、002标注、原损失、first_point增强和训练Dropout，全部BN运行统计固定，学习率仍为SGIN非骨干1e-5/桥8e-5。
+
+该入口在正式Notebook单元同步训练、SwanLab在线，不同时启动消融队列。每步检查ResNet无梯度、GCN及原评分头收到梯度；`sgin_backbone_freeze_audit.json`每轮核对骨干参数/缓冲区哈希不变，并记录图网络和评分头哈希变化。产物仍位于`/app/trained_models/description21`；保留逐轮指标/逐图评分/日志/best/last，完成后导出epochs1_10_metrics.csv和epochs2_10_metrics.csv。继承epoch1与新训练轮次分开标注，best仍只按五属性平均QWK＋总分SROCC选。
+
 2026-12-17 新增可重复使用的消融入口：[run_ablation_experiments.ipynb](run_ablation_experiments.ipynb)，配置与串行执行代码在 [ablation_experiments.py](ablation_experiments.py)。目前只准备代码，未启动任何消融，不影响正在运行的SketchSiam实验。Notebook提供13种方案，默认选中full、去A桥、去B桥、去A/B桥；其他包括patch关系、评分梯度回传、文本CE/Tag BCE/未交互评分辅助项、残差结构替换及3种SGIN日程对照。不是所有方案都属于单模块删除，具体改动边界在Notebook中列明。
 
 每个实验累计最多10轮。默认从同一完整SGIN专家独立初始化，第1轮训练SGIN，再恢复本变体自己的完整last，冻结SGIN训练第2—10轮；保留Dropout、固定BN运行统计。**先训练后冻结，不是后续解冻。** 当前SketchSiam骨干初始化实验全10轮训练SGIN，与该专家主线不同，不能作为仅改变初始化的严格单变量消融。所有变体保持原SGIN头最终评分、Fold0/seed42、002标注、batch1×累积16、SGIN lr1e-5/桥lr8e-5、constant调度/warmup0及在线SwanLab，命名的损失/日程变体只作明确声明的变化。

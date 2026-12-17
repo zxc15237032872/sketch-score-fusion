@@ -51,7 +51,7 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
                  qformer_heads=8, qformer_cross_attention_freq=2, qformer_dropout=.1,
                  visual_bridge=True, sgin_attr_weight=1., sgin_total_weight=.02,
                  sgin_label_smoothing=.05, sgin_train_augmentation='none', freeze_sgin=False,
-                 sgin_frozen_eval=False, **kwargs):
+                 sgin_frozen_eval=False, freeze_sgin_backbone=False, **kwargs):
         super().__init__(**kwargs)
         # No independently fitted score head on Qwen hidden states.
         del self.score_head, self.total_score_head
@@ -66,11 +66,16 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
         # Immutable initialization baseline, evaluated on EXACTLY the same images.
         self.initial_sgin = copy.deepcopy(sgin_model).requires_grad_(False).eval()
         self.freeze_sgin = bool(freeze_sgin)
+        self.freeze_sgin_backbone = bool(freeze_sgin_backbone)
         self.sgin_frozen_eval = bool(sgin_frozen_eval)
+        if self.freeze_sgin and self.freeze_sgin_backbone:
+            raise ValueError('冻结整个SGIN与只冻结ResNet互斥')
         if self.sgin_frozen_eval and not self.freeze_sgin:
             raise ValueError('SGIN固定eval模式要求冻结其全部参数')
         if self.freeze_sgin:
             self.sgin.requires_grad_(False)
+        elif self.freeze_sgin_backbone:
+            self.sgin.backbone.requires_grad_(False)
         # Keep the original training augmentation and dropout schedule. BN
         # statistics remain fixed below; eval predictions are deterministic.
         self.language_feedback = bool(language_feedback)

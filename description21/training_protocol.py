@@ -37,10 +37,11 @@ def optimizer_parameter_groups(model, args):
         raise RuntimeError('No trainable parameters')
     if args.scoring_model != 'sgin':
         return trainable
-    # Retain the original group/order and Adam moments when freezing SGIN.
+    # Retain the original group/order and Adam moments for either freeze scope.
     # AdamW skips parameters whose grad is None, including weight decay.
     native = [p for p in model.sgin.parameters()
-              if p.requires_grad or getattr(model, 'freeze_sgin', False)]
+              if p.requires_grad or getattr(model, 'freeze_sgin', False)
+              or getattr(model, 'freeze_sgin_backbone', False)]
     native_ids = {id(p) for p in native}
     decay = getattr(args, 'sgin_weight_decay', None)
     return [

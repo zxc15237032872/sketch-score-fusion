@@ -53,7 +53,8 @@ from checkpoint_selection import QWK_KEY, SCORE_KEY, SELECTION_RULE, selection_s
 from training_resume import (capture_training_state, prepare_resume, restore_optimizer_scheduler,
                              restore_training_randomness, seed_resume_outputs)
 from training_protocol import accumulation_groups, optimizer_parameter_groups, optimizer_steps_per_epoch
-from feedback_diagnostics import feedback_summary, sgin_state_digest
+from feedback_diagnostics import (feedback_summary, sgin_state_digest, begin_backbone_freeze_audit,
+                                  backbone_gradient_metrics, update_backbone_freeze_audit)
 from pass1_grounding import GroundingRecord, load_grounding_records
 from sgin_teacher import (
     gather_grounded_two_pass_batch,
@@ -877,7 +878,8 @@ def prepare_model(
                             sgin_label_smoothing=args.sgin_label_smoothing,
                             sgin_train_augmentation=getattr(args, 'sgin_train_augmentation', 'none'),
                             freeze_sgin=getattr(args, 'freeze_sgin', False),
-                            sgin_frozen_eval=getattr(args, 'sgin_frozen_eval', False))
+                            sgin_frozen_eval=getattr(args, 'sgin_frozen_eval', False),
+                            freeze_sgin_backbone=getattr(args, 'freeze_sgin_backbone', False))
     framework = framework_class(
         **sgin_options,
         vlm_model=base_model,
@@ -1119,6 +1121,8 @@ def train_epoch(
                                  lr=f"{optimizer.param_groups[0]['lr']:.2e}",
                                  updates=completed_steps, tags=total_tags)
 
+        partial_freeze_metrics = (backbone_gradient_metrics(model)
+                                 if getattr(model, 'freeze_sgin_backbone', False) else {})
         torch.nn.utils.clip_grad_norm_(
             [parameter for parameter in model.parameters() if parameter.requires_grad],
             max_norm=1.0,
@@ -1140,6 +1144,7 @@ def train_epoch(
             if getattr(model, 'freeze_sgin', False):
                 step_metrics['sgin_frozen'] = 1.
                 step_metrics['sgin_gradient_tensors'] = float(sum(p.grad is not None for p in model.sgin.parameters()))
+            step_metrics.update(partial_freeze_metrics)
             step_log_fn(step_metrics, step_offset + completed_steps)
     progress.close()
     if completed_steps == 0:
@@ -1693,6 +1698,10 @@ def parse_args() -> argparse.Namespace:
                         help='冻结全部SGIN参数，保留原训练增强/Dropout及固定BN统计')
     parser.add_argument('--fork-freeze-sgin', action='store_true',
                         help='从完整断点分叉，仅改变SGIN参数是否冻结')
+    parser.add_argument('--freeze-sgin-backbone', action='store_true',
+                        help='仅冻结SGIN的ResNet；图网络、属性模块与原评分头继续训练')
+    parser.add_argument('--fork-freeze-sgin-backbone', action='store_true',
+                        help='从完整断点独立分叉，仅改变ResNet冻结状态')
     parser.add_argument('--sgin-frozen-eval', action='store_true', help='冻结SGIN并固定其eval模式，其他模块仍训练')
     parser.add_argument('--fork-frozen-eval', action='store_true', help='从父断点分叉冻结SGIN eval对照')
     parser.add_argument('--fork-text-scope', action='store_true', help='只允许确定性的负例文本范围修正数据分叉')
@@ -1745,6 +1754,10 @@ def main() -> None:
         raise ValueError('冻结SGIN分叉需要SGIN模式、完整断点及--freeze-sgin')
     if args.freeze_sgin and args.scoring_model != 'sgin':
         raise ValueError('--freeze-sgin只适用于SGIN评分模式')
+    if args.freeze_sgin_backbone and (args.freeze_sgin or args.sgin_frozen_eval or args.scoring_model != 'sgin'):
+        raise ValueError('只冻结ResNet需要SGIN模式，不能同时冻结整个SGIN或固定其eval模式')
+    if args.fork_freeze_sgin_backbone and (not args.resume_checkpoint or not args.freeze_sgin_backbone or args.eval_checkpoint):
+        raise ValueError('只冻结ResNet分叉需要完整父断点及--freeze-sgin-backbone')
     if args.sgin_frozen_eval and not args.freeze_sgin:
         raise ValueError('--sgin-frozen-eval需要--freeze-sgin')
     if args.fork_frozen_eval and (not args.resume_checkpoint or not args.sgin_frozen_eval):
@@ -1977,6 +1990,7 @@ def main() -> None:
           'effective_image_batch': args.batch_size * args.gradient_accumulation_steps,
           'optimizer_steps_per_epoch': batches_per_epoch,
           'sgin_frozen': args.freeze_sgin,
+          'sgin_backbone_frozen': args.freeze_sgin_backbone,
           'sgin_frozen_eval': args.sgin_frozen_eval,
           'sgin_trainable_parameters': sum(p.numel() for p in model.sgin.parameters() if p.requires_grad) if args.scoring_model == 'sgin' else None,
           'sgin_batchnorm': 'frozen_running_statistics',
@@ -2061,6 +2075,12 @@ def main() -> None:
             with open(os.path.join(run_dir, 'sgin_freeze_audit.json'), 'w') as file:
                 json.dump(freeze_audit, file, indent=2)
             print('[SGINFreeze] ' + json.dumps(freeze_audit), flush=True)
+        backbone_freeze_audit = None
+        if args.freeze_sgin_backbone:
+            backbone_freeze_audit = begin_backbone_freeze_audit(model, args.resume_checkpoint)
+            with open(os.path.join(run_dir, 'sgin_backbone_freeze_audit.json'), 'w') as file:
+                json.dump(backbone_freeze_audit, file, indent=2)
+            print('[SGINBackboneFreeze] ' + json.dumps(backbone_freeze_audit), flush=True)
         for epoch in range(start_epoch, args.epochs + 1):
             train_losses, completed_steps = train_epoch(
                 model=model,
@@ -2108,6 +2128,12 @@ def main() -> None:
                     json.dump(freeze_audit, file, indent=2)
                 if not unchanged:
                     raise RuntimeError('冻结SGIN的参数或缓冲区发生变化')
+            if backbone_freeze_audit is not None:
+                try:
+                    update_backbone_freeze_audit(model, backbone_freeze_audit, epoch)
+                finally:
+                    with open(os.path.join(run_dir, 'sgin_backbone_freeze_audit.json'), 'w') as file:
+                        json.dump(backbone_freeze_audit, file, indent=2)
             with open(os.path.join(run_dir, f'feedback_diagnostics_epoch{epoch}.json'), 'w') as file:
                 json.dump(model.last_feedback_summary, file, indent=2)
             with open(os.path.join(run_dir, f'val_scores_epoch{epoch}.jsonl'), 'w', encoding='utf-8') as file:

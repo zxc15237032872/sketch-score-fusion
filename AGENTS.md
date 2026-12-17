@@ -1,5 +1,20 @@
 # description21 项目长期约束
 
+## 仅冻结ResNet续训授权（2026-12-17；本节为新授权，尚未启动）
+
+- 用户明确要求试验“冻结ResNet、图卷积继续训练”，接续此前同一epoch1断点对照的讨论，累计目标采用epoch10：继承旧专家主线已完成的epoch1，新训练epoch2—10共9轮，不重训epoch1、不追加epoch11。用户末句“如果”未写完，已异步询问是否有补充限制；在等待期间准备代码，若有补充及时遵循。
+- 专用Notebook为`description21/run_frozen_resnet_to_epoch10.ipynb`。父断点是`/workspace/runs/description21/sgin_qwen_qformer_full_sgin_aligned_v2_f0_s42_20261206_232148_f6d977/checkpoints/grounded_fold0_20261206_232207/last`，不是SketchSiam起训分支，也不从旧冻结SGIN的epoch10续接。
+- 使用`--freeze-sgin-backbone --fork-freeze-sgin-backbone`，仅将`freeze_sgin_backbone`从False改成True；`freeze_sgin=False`、`sgin_frozen_eval=False`。只冻结`sgin.backbone`的所有参数，SGIN特征融合、属性模块、GCN、五属性头和总分头保持可训练；A/B桥、Qwen LoRA与Tag分类头继续更新。保留SGIN训练Dropout及first_point增强，全部BN运行统计继续固定。
+- 保持完整专家初始化、原002标注、Fold0/seed42、batch1×累积16、每轮67次更新、SGIN非骨干lr1e-5/桥lr8e-5、文本CE系数1及其余损失。完整恢复模型、原两组AdamW所有状态和参数顺序、constant调度、RNG及加载器状态；预检应确认epoch1/step67、1023项AdamW状态，唯一声明配置变化为骨干冻结。
+- 所有训练必须在专用Notebook正式单元同步执行、SwanLab在线；产物放`/app/trained_models/description21`，每轮保留指标、逐图评分及反馈诊断，best唯一规则仍为五属性平均QWK＋总分SROCC。`sgin_backbone_freeze_audit.json`核验ResNet参数及缓冲区哈希不变，记录GCN与评分头哈希变化；每步要求骨干梯度张量0、图卷积与原评分头收到梯度。新试验不同时启动13组消融队列。
+- 此条仅记录授权和准备；实际启动后另补运行目录、PID、SwanLab与实现提交。先检查active_run.json及旧任务状态，不重复启动。
+
+## SketchSiam十轮完成核实（2026-12-17 08:32只读查询）
+
+- 2026-12-15起训的SketchSiam分支已正常完成全部epoch1—10，result.json为completed/exit_code0，北京时间2026-12-17 05:48:51结束，SwanLab为finished。
+- 按联合指标best为epoch9：平均QWK0.6126370197、总分SROCC0.8659511610、联合1.4785881807、RMSE6.2014861107、Tag F1 0.4956011730。last为epoch10：平均QWK0.5182018567、总分SROCC0.8484057981、联合1.3666076549、RMSE12.3712701797、Tag F1 0.5195303139。不能继续沿用“best为epoch6”的中途记录，也不能把epoch10误认为best。
+- 已核实旧专家冻结主线epoch10：QWK0.8004858014、SROCC0.8984567336、联合1.6989425351、RMSE3.9622466564、Tag F1 0.7535811423。两条主线同时存在初始化、学习率和冻结日程差异，不能据此只归因于初始化。
+
 ## 消融Notebook准备（2026-12-17；尚未启动）
 
 - 用户要求在现有试验运行期间准备后续消融Notebook，尽量写齐可用变体，每个实验累计最多10轮。此请求授权代码准备，不授权立即启动消融队列，不中断或重复启动当前SketchSiam试验。
