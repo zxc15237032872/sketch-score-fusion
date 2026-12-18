@@ -9,8 +9,10 @@
 - 方法版本为`sgin_qwen_qformer_v2_semantic_defect_v1`；新增四个参数张量，父模型自定义状态只能缺少这四项。按保存的参数名恢复全部1023项原AdamW状态和原两组顺序，新头独立初始化；恢复constant调度、RNG和加载器状态。保留warmup_ratio0.01，实际恢复warmup_steps0/total_steps67，不重置优化器或静默容忍其他缺失。
 - 保留历史Val_Tag_F1作为视觉头指标，新增Val_Semantic_Tag_F1/Macro_F1/AP和仅训练集统计的Val_TrainPrior_Tag指标。所有25类参与指标，保存6700条验证Tag概率和268张图评分；语义分类F1仍不等于生成文字质量。训练先验不得使用验证标签，标签与参考描述不得进入反馈推理输入。
 - 新产物仍放`/app/trained_models/description21`，Notebook同步、SwanLab在线、逐轮指标和SGIN冻结哈希审计不变；best仍只按五属性平均QWK＋总分SROCC。继承epoch1的best没有语义头，保留其原架构，不冒称为新方法；本次新语义模型无论优劣均保存在last。完成后导出单轮JSON、比较CSV与上下文错配诊断。
-- 本节目前记录授权与实现协议，不表示已启动或完成；实际状态先查active_run.json与该Notebook，避免重复启动。
+- 启动与完成必须读取active_run.json、实际日志与该Notebook；仅有实现协议不能当作完成证据，避免重复启动。
 - 实现已在隔离候选目录通过服务器71项CPU单元/回归测试，含反馈表征的参考答案不变性、语义监督到Qwen/B桥的梯度、全部原AdamW状态按名迁移与下一步更新等价、原SGIN前向及冻结回放；16个Notebook单元已完成语法检查。这些不等同真实7B训练已经启动或一轮完成。
+- 已于2026-12-18 19:58:35（北京时间）通过上述专用Notebook正式单元13实际启动，运行目录`/app/trained_models/description21/sgin_qwen_qformer_semantic_defect_frozen_sgin_full_sgin_aligned_v2_f0_s42_resume_to_e2_20261218_195835_9f6db7`，PID34745，execution_mode=notebook，日志train.log；SwanLab在线`https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/bclkmflq`，实际训练代码提交`63d73d0`。先查该目录与active_run.json，不重复启动，不把旧ResNet试验completed误认成本轮已结束。
+- 实际7B启动日志核实恢复1518个原自定义状态张量，仅新增语义头四个参数；按名恢复全部1023项原AdamW状态及原两组，rng_restored=true，completed_epoch1/next_epoch2/target_epoch2/global_step67。SGIN可训练参数0，起始完整哈希仍为`e2fe15ff6c899d5fc4c3d81d7cb03a4900ed9260f5c8f30a0c72392a352b06fc`；新语义头初始SHA256为`72687dbc7b5447e6e834129c66a7e2f809272526dd1ab9e7951f5580c925d242`。已处理首批训练图片，此处只是启动证据，尚无新增epoch2验证结果。
 
 ## 仅冻结ResNet十轮完成核实（2026-12-18）
 

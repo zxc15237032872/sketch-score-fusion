@@ -1867,3 +1867,5 @@ SGIN全部冻结，保留训练Dropout和first_point增强、固定BN统计。A/
 保留`Val_Tag_F1`为视觉头指标，新增`Val_Semantic_Tag_F1`、`Val_Semantic_Tag_Macro_F1/AP`及训练集Tag先验基线；所有25类参与评价，不用分类F1代表生成文字质量。逐图评分、6700条Tag预测、冻结审计、反馈错配诊断和完整指标均保留。
 
 产物放`/app/trained_models/description21`，Notebook结束后导出`epoch2_semantic_defect_metrics.json`与`epoch2_semantic_defect_comparison.csv`。best仍仅由五属性平均QWK＋总分SROCC决定；若继承epoch1为best，它保持原架构、没有语义头，本次新增模型的完整权重在last。该入口不自动执行其他消融或追加epoch3。
+
+2026-12-18 19:58:35（北京时间）已在专用Notebook正式单元13启动，运行目录`/app/trained_models/description21/sgin_qwen_qformer_semantic_defect_frozen_sgin_full_sgin_aligned_v2_f0_s42_resume_to_e2_20261218_195835_9f6db7`，PID34745，`execution_mode=notebook`；[SwanLab在线实验](https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/bclkmflq)，实际训练代码提交`63d73d0`。71项服务器CPU测试通过；实际启动已确认恢复全部1023项原AdamW状态与RNG、SGIN可训练参数0、只新增语义头四个参数张量。此处记录启动，不表示新增epoch2已经完成；先读本目录的结果与active_run.json，不重复启动。
