@@ -59,6 +59,9 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
             raise ValueError('interaction_mode must be qformer or residual')
         self.interaction_mode = interaction_mode
         self.architecture = f"sgin_qwen_{interaction_mode}_v2"
+        if self.semantic_defect_head is not None:
+            from semantic_defect import ARCH_SUFFIX
+            self.architecture += ARCH_SUFFIX
         self.score_source = "sgin.attr_heads+sgin.total_head"
         if list(sgin_model.attr_names) != list(ATTR_ORDER):
             raise ValueError("SGIN attribute order differs from the training targets")

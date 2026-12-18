@@ -17,13 +17,14 @@ _MUTABLE_OPTIONS = {
     'no_save', 'verify_replay', 'check_training_protocol_only',
     'fork_text_loss', 'fork_freeze_sgin', 'fork_frozen_eval', 'fork_text_scope',
     'feedback_counterfactuals', 'fork_freeze_sgin_backbone',
+    'fork_semantic_defect',
 }
 
 
 def validate_resume_options(saved, current):
     """Changing model/data/loss/optimizer settings is a new experiment."""
     defaults = {'lambda_text': 1.0, 'freeze_sgin': False, 'sgin_frozen_eval': False,
-                'freeze_sgin_backbone': False}
+                'freeze_sgin_backbone': False, 'lambda_semantic_tag': 0.0}
     saved = {**defaults, **LEGACY_PROTOCOL_DEFAULTS, **saved}
     current = {**defaults, **LEGACY_PROTOCOL_DEFAULTS, **current}
     for options in (saved, current):
@@ -37,9 +38,13 @@ def validate_resume_options(saved, current):
                    if key not in _MUTABLE_OPTIONS and current.get(key) != value]
     changes = {}
     forks = ('fork_text_loss', 'fork_freeze_sgin', 'fork_frozen_eval', 'fork_text_scope',
-             'fork_freeze_sgin_backbone')
+             'fork_freeze_sgin_backbone', 'fork_semantic_defect')
     if sum(bool(current.get(k)) for k in forks) > 1:
         raise ValueError('一次只能执行一种已声明的分叉对照')
+    if current.get('fork_semantic_defect'):
+        from semantic_defect import validate_semantic_fork
+        changes = validate_semantic_fork(saved, current, differences)
+        differences = []
     if current.get('fork_freeze_sgin_backbone'):
         if (differences != ['freeze_sgin_backbone'] or saved['freeze_sgin_backbone']
                 or not current['freeze_sgin_backbone'] or current['freeze_sgin']):
@@ -156,6 +161,15 @@ def prepare_resume(checkpoint, args, train_keys, val_keys, batches_per_epoch):
 
 def restore_optimizer_scheduler(bundle, optimizer, scheduler, model=None):
     state = bundle['trainer']
+    if 'lambda_semantic_tag' in bundle.get('option_changes', {}):
+        if model is None:
+            raise ValueError('语义监督优化器迁移必须提供模型参数名')
+        from semantic_defect import migrate_optimizer_state
+        migrated, audit = migrate_optimizer_state(bundle, optimizer, model)
+        optimizer.load_state_dict(migrated)
+        scheduler.load_state_dict(state['scheduler'])
+        model.semantic_optimizer_migration = audit
+        return
     expected = [len(group['params']) for group in optimizer.param_groups]
     stored = [len(group['params']) for group in state['optimizer']['param_groups']]
     if expected != stored:

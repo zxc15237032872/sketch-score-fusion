@@ -53,6 +53,7 @@ from checkpoint_selection import QWK_KEY, SCORE_KEY, SELECTION_RULE, selection_s
 from training_resume import (capture_training_state, prepare_resume, restore_optimizer_scheduler,
                              restore_training_randomness, seed_resume_outputs)
 from training_protocol import accumulation_groups, optimizer_parameter_groups, optimizer_steps_per_epoch
+from semantic_defect import classification_metrics, prior_probabilities, validate_custom_state_migration
 from feedback_diagnostics import (feedback_summary, sgin_state_digest, begin_backbone_freeze_audit,
                                   backbone_gradient_metrics, update_backbone_freeze_audit)
 from pass1_grounding import GroundingRecord, load_grounding_records
@@ -893,6 +894,8 @@ def prepare_model(
         lambda_score=args.lambda_score,
         lambda_total=args.lambda_total,
         lambda_tag=args.lambda_tag,
+        lambda_semantic_tag=getattr(args, 'lambda_semantic_tag', 0.0),
+        semantic_defect_seed=args.seed,
         lambda_text=getattr(args, 'lambda_text', 1.0),
         lambda_kd=args.lambda_kd,
         lambda_align=args.lambda_align,
@@ -1123,6 +1126,14 @@ def train_epoch(
 
         partial_freeze_metrics = (backbone_gradient_metrics(model)
                                  if getattr(model, 'freeze_sgin_backbone', False) else {})
+        semantic_head = getattr(model, 'semantic_defect_head', None)
+        if semantic_head is not None:
+            gradients = [p.grad for p in semantic_head.parameters() if p.grad is not None]
+            if len(gradients) != 4:
+                raise RuntimeError('语义缺陷头没有收到完整梯度')
+            partial_freeze_metrics['semantic_head_gradient_tensors'] = float(len(gradients))
+            partial_freeze_metrics['semantic_head_gradient_norm'] = float(
+                sum(g.detach().float().square().sum() for g in gradients).sqrt())
         torch.nn.utils.clip_grad_norm_(
             [parameter for parameter in model.parameters() if parameter.requires_grad],
             max_norm=1.0,
@@ -1168,6 +1179,7 @@ def evaluate_epoch(
     max_new_tokens: int,
     prediction_records: Optional[List[Dict]] = None,
     diagnostic_cache: Optional[List[Dict]] = None,
+    classification_records: Optional[List[Dict]] = None,
 ) -> Tuple[Dict[str, float], List[Dict[str, str]]]:
     """评估图片级评分和 Tag 级诊断；生成仅覆盖有限个 Tag 微批次。"""
     if tag_micro_batch_size <= 0:
@@ -1179,6 +1191,7 @@ def evaluate_epoch(
     initial_totals, unconditioned_totals = [], []
     initial_attributes, unconditioned_attributes, ordinal_attributes = [], [], []
     tag_logits, tag_targets = [], []
+    semantic_logits = []
     all_tag_names: List[str] = []
     generations: List[Dict[str, str]] = []
     language_image_vectors = []
@@ -1214,6 +1227,7 @@ def evaluate_epoch(
 
         tag_features: List[Tensor] = []
         batch_tag_logits: List[Tensor] = []
+        batch_semantic_logits: List[Tensor] = []
         for start in range(0, len(tags), tag_micro_batch_size):
             stop = min(start + tag_micro_batch_size, len(tags))
             prepared = prepare_tag_microbatch(
@@ -1240,6 +1254,8 @@ def evaluate_epoch(
                 )
             tag_features.append(output.tag_feature)
             batch_tag_logits.append(output.tag_logits)
+            if output.semantic_tag_logits is not None:
+                batch_semantic_logits.append(output.semantic_tag_logits)
             if should_generate:
                 generated_microbatches += 1
                 if output.generated_text is not None:
@@ -1317,6 +1333,20 @@ def evaluate_epoch(
         gt_scores.append(gt_score_batch.float().cpu().numpy())
         gt_totals.append(gt_total_batch.float().cpu().numpy())
         tag_logits.append(torch.cat(batch_tag_logits, dim=0).float().cpu().numpy())
+        if batch_semantic_logits:
+            current_semantic = torch.cat(batch_semantic_logits).float().cpu().numpy()
+            if len(current_semantic) != len(tags):
+                raise RuntimeError('语义分类预测必须覆盖全部Tag')
+            semantic_logits.append(current_semantic)
+            if classification_records is not None:
+                visual = torch.cat(batch_tag_logits).float().sigmoid().cpu().tolist()
+                semantic = 1 / (1 + np.exp(-np.clip(current_semantic, -80, 80)))
+                priors = getattr(model, 'semantic_tag_priors', {})
+                for j, tag in enumerate(tags):
+                    classification_records.append({'image_key': str(image_keys[int(image_indices[j])]),
+                        'tag': str(tag), 'has_defect_gt': int(has_defects[j]),
+                        'visual_probability': visual[j], 'semantic_probability': float(semantic[j]),
+                        'train_prior_probability': priors.get(str(tag)), 'threshold': .5})
         tag_targets.append(has_defects.float().cpu().numpy())
 
     if not pred_scores:
@@ -1330,6 +1360,17 @@ def evaluate_epoch(
         tag_targets=np.concatenate(tag_targets, axis=0),
         tag_names=all_tag_names,
     )
+    if semantic_logits:
+        targets = np.concatenate(tag_targets)
+        semantic = np.concatenate(semantic_logits)
+        metrics.update(classification_metrics(semantic, targets, all_tag_names))
+        metrics.update({key.replace('Val_Tag', 'Val_Visual_Tag', 1): value
+                        for key, value in list(metrics.items()) if key.startswith('Val_Tag')})
+        priors = getattr(model, 'semantic_tag_priors', None)
+        if priors is not None:
+            probabilities = np.asarray([priors[tag] for tag in all_tag_names])
+            prior_logits = np.log(probabilities) - np.log1p(-probabilities)
+            metrics.update(classification_metrics(prior_logits, targets, all_tag_names, 'Val_TrainPrior_Tag'))
     if initial_totals:
         target = np.concatenate(gt_totals)
         for label, predictions in (("Initial", initial_totals), ("Unconditioned", unconditioned_totals)):
@@ -1416,14 +1457,13 @@ def save_checkpoint(
     torch.save(trainer_state, os.path.join(output_dir, "trainer_state.pt"))
 
 
-def load_checkpoint_for_evaluation(model, checkpoint_dir: str, args) -> None:
+def load_checkpoint_for_evaluation(model, checkpoint_dir: str, args, *, allow_semantic_fork=False) -> None:
     """Restore both adapter and custom heads; refuse incompatible architectures."""
     from peft.utils import load_peft_weights, set_peft_model_state_dict
 
     path = os.path.join(checkpoint_dir, "grounded_two_pass_heads.pt")
     saved = torch.load(path, map_location="cpu", weights_only=False)
-    if saved.get("architecture") != model.architecture:
-        raise ValueError(f"Checkpoint architecture {saved.get('architecture')} != {model.architecture}")
+    migration = validate_custom_state_migration(model, saved, allow_semantic_fork)
     shape_options = ("fold", "lora_rank", "d_sgin", "d_f4", "mil_attention_dim",
                      "adapter_hidden_dim", "num_prefix_tokens", "patch_context",
                      "tag_aggregator", "set_hidden_dim", "set_num_heads", "set_num_inds")
@@ -1435,12 +1475,12 @@ def load_checkpoint_for_evaluation(model, checkpoint_dir: str, args) -> None:
         if saved.get("args", {}).get(key) != getattr(args, key):
             raise ValueError(f"Evaluation option --{key.replace('_', '-')} differs from checkpoint")
     state = saved["custom_state"]
-    expected = {k for k in model.state_dict() if not k.startswith("vlm_model.")}
-    if set(state) != expected:
-        raise ValueError("Checkpoint is missing custom heads or contains unexpected modules")
     model.load_state_dict(state, strict=False)  # Base VLM is restored separately.
     adapter_state = load_peft_weights(checkpoint_dir, device="cpu")
     set_peft_model_state_dict(model.vlm_model, adapter_state)
+    if migration is not None:
+        model.semantic_model_migration = migration
+        print('[SemanticModelMigration] ' + json.dumps(migration), flush=True)
 
 
 _swanlab_logger = None
@@ -1690,6 +1730,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lambda-score", type=float, default=1.5, help="历史 Qwen 评分头权重；SGIN 使用 --sgin-attr-weight")
     parser.add_argument("--lambda-total", type=float, default=0.5, help="历史 Qwen 总分头权重；SGIN 使用 --sgin-total-weight")
     parser.add_argument("--lambda-tag", type=float, default=0.3)
+    parser.add_argument('--lambda-semantic-tag', type=float, default=0.,
+                        help='对答案前Qwen反馈表征施加真实二值缺陷监督；默认关闭')
+    parser.add_argument('--fork-semantic-defect', action='store_true',
+                        help='显式新增语义头并迁移全部原状态；分类总预算保持不变')
     parser.add_argument("--lambda-text", type=float, default=1.0,
                         help="文本生成 CE 系数；默认1保持历史训练行为")
     parser.add_argument("--fork-text-loss", action="store_true",
@@ -1744,6 +1788,13 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if not math.isfinite(args.lambda_semantic_tag) or args.lambda_semantic_tag < 0:
+        raise ValueError('--lambda-semantic-tag 必须是有限非负数')
+    if args.lambda_semantic_tag and args.scoring_model != 'sgin':
+        raise ValueError('语义反馈监督仅适用于SGIN最终评分路径')
+    if args.fork_semantic_defect and (not args.resume_checkpoint or args.eval_checkpoint
+                                    or args.lambda_semantic_tag <= 0 or not args.freeze_sgin):
+        raise ValueError('语义分叉需要父完整断点、冻结SGIN并启用语义缺陷损失')
     if args.resume_checkpoint and args.eval_checkpoint:
         raise ValueError('resume-checkpoint 和 eval-checkpoint 不能同时使用')
     if args.check_resume_only and not args.resume_checkpoint:
@@ -1914,8 +1965,11 @@ def main() -> None:
               'legacy_rng_missing': 'rng_state' not in resume['trainer']}))
         return
     model, processor = prepare_model(args, device)
+    if args.lambda_semantic_tag:
+        model.semantic_tag_priors = prior_probabilities(tag_pos_records)
     if resume is not None:
-        load_checkpoint_for_evaluation(model, str(resume['checkpoint']), args)
+        load_checkpoint_for_evaluation(model, str(resume['checkpoint']), args,
+                                       allow_semantic_fork=args.fork_semantic_defect)
     if args.eval_checkpoint:
         load_checkpoint_for_evaluation(model, args.eval_checkpoint, args)
         evaluation_dir = os.path.join(
@@ -2026,12 +2080,22 @@ def main() -> None:
                                                   "third_party/set_transformer/modules.py",
                                                    "third_party/set_transformer/models.py",
                                                     "sgin_qwen_framework.py", "SGIN/models/sgin_network.py",
-                                                  "query_bridges.py", "feedback_diagnostics.py", "text_scope_revision.py", "semantic_counterfactuals.py", "third_party/lavis_qformer/Qformer.py",
+                                                  "query_bridges.py", "feedback_diagnostics.py", "text_scope_revision.py", "semantic_counterfactuals.py", "semantic_defect.py", "third_party/lavis_qformer/Qformer.py",
                                                     "third_party/lavis_qformer/UPSTREAM.json")},
                    "train_images": sorted(train_keys), "val_images": sorted(val_keys)},
                   file, ensure_ascii=False, indent=2)
     with open(os.path.join(run_dir, "tag_pos_weights.json"), "w", encoding="utf-8") as file:
         json.dump(tag_pos_records, file, ensure_ascii=False, indent=2)
+    if args.lambda_semantic_tag:
+        with open(os.path.join(run_dir, 'semantic_defect_protocol.json'), 'w', encoding='utf-8') as file:
+            json.dump({'architecture': model.architecture, 'feature': 'answer_free_context_masked_mean',
+                       'lambda_visual_tag': args.lambda_tag, 'lambda_semantic_tag': args.lambda_semantic_tag,
+                       'lambda_text': args.lambda_text, 'score_source': model.score_source,
+                       'training_tag_priors': model.semantic_tag_priors,
+                       'model_migration': getattr(model, 'semantic_model_migration', None),
+                       'optimizer_migration': getattr(model, 'semantic_optimizer_migration', None),
+                       'inherited_best_has_semantic_head': False if args.fork_semantic_defect else None},
+                      file, ensure_ascii=False, indent=2)
 
     _init_swanlab(args, run_dir)
     best_score = -math.inf
@@ -2059,6 +2123,7 @@ def main() -> None:
                              'restored_optimizer_states': len(optimizer.state),
                              'learning_rates': [group['lr'] for group in optimizer.param_groups],
                              'option_changes': resume['option_changes'],
+                             'semantic_optimizer_migration': getattr(model, 'semantic_optimizer_migration', None),
                              'selection_rule': SELECTION_RULE, 'previous_best_score': best_score, **rng_report}
             with open(os.path.join(run_dir, 'resume_manifest.json'), 'w', encoding='utf-8') as file:
                 json.dump(resume_record, file, ensure_ascii=False, indent=2)
@@ -2108,6 +2173,8 @@ def main() -> None:
             )
             global_step += completed_steps
             prediction_records = []
+            classification_records = [] if args.lambda_semantic_tag else None
+            semantic_diagnostic_cache = [] if args.lambda_semantic_tag else None
             val_metrics, generations = evaluate_epoch(
                 model=model,
                 dataloader=val_loader,
@@ -2119,6 +2186,8 @@ def main() -> None:
                 gen_eval_batches=args.gen_eval_batches,
                 max_new_tokens=args.max_new_tokens,
                 prediction_records=prediction_records,
+                classification_records=classification_records,
+                diagnostic_cache=semantic_diagnostic_cache,
             )
             if freeze_audit is not None:
                 after = sgin_state_digest(model)
@@ -2139,6 +2208,10 @@ def main() -> None:
             with open(os.path.join(run_dir, f'val_scores_epoch{epoch}.jsonl'), 'w', encoding='utf-8') as file:
                 for record in prediction_records:
                     file.write(json.dumps(record, ensure_ascii=False) + '\n')
+            if classification_records is not None:
+                with open(os.path.join(run_dir, f'val_tag_predictions_epoch{epoch}.jsonl'), 'w', encoding='utf-8') as file:
+                    for record in classification_records:
+                        file.write(json.dumps(record, ensure_ascii=False) + '\n')
             epoch_metrics = {
                 "epoch": float(epoch),
                 **train_losses,
@@ -2199,6 +2272,14 @@ def main() -> None:
                         schedule_total_steps=total_steps, schedule_warmup_steps=warmup_steps,
                     )
                     print(f"[Checkpoint] 新 best 保存至 {checkpoint_dir}")
+            if semantic_diagnostic_cache is not None:
+                from semantic_counterfactuals import run_counterfactuals, save_counterfactuals
+                summary, diagnostic_predictions = run_counterfactuals(model, semantic_diagnostic_cache, device, args.seed)
+                destination = os.path.join(run_dir, f'feedback_counterfactuals_epoch{epoch}')
+                os.makedirs(destination, exist_ok=True)
+                save_counterfactuals(destination, summary, diagnostic_predictions, semantic_diagnostic_cache)
+                for name, values in summary['conditions'].items():
+                    _log_to_swanlab(values, step=epoch, prefix='counterfactual/' + name)
     finally:
         _finish_swanlab()
         best_label = f'{best_score:.6f}' if best_epoch_number is not None else 'unavailable'

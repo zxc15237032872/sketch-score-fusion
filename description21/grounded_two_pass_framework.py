@@ -406,6 +406,7 @@ class JointAttributeTextConsistencyLoss(nn.Module):
         lambda_kd: float,
         lambda_align: float,
         lambda_text: float = 1.0,
+        lambda_semantic_tag: float = 0.0,
     ) -> None:
         super().__init__()
         if any(value < 0.0 for value in (lambda_score, lambda_total, lambda_tag, lambda_kd, lambda_align)):
@@ -418,6 +419,9 @@ class JointAttributeTextConsistencyLoss(nn.Module):
         if not math.isfinite(lambda_text) or lambda_text < 0:
             raise ValueError("lambda_text 必须是有限的非负数")
         self.lambda_text = float(lambda_text)
+        if not math.isfinite(lambda_semantic_tag) or lambda_semantic_tag < 0:
+            raise ValueError('lambda_semantic_tag 必须为有限非负数')
+        self.lambda_semantic_tag = float(lambda_semantic_tag)
 
     def tag_objective(
         self,
@@ -425,6 +429,7 @@ class JointAttributeTextConsistencyLoss(nn.Module):
         tag_logits: Tensor,
         has_defect: Optional[Tensor],
         tag_pos_weight: Optional[Tensor],
+        semantic_tag_logits: Optional[Tensor] = None,
     ) -> Tuple[Optional[Tensor], Dict[str, Tensor]]:
         """计算一个 Tag 微批次的语言生成与缺陷分类目标。"""
         components: Dict[str, Tensor] = {}
@@ -454,6 +459,17 @@ class JointAttributeTextConsistencyLoss(nn.Module):
             weighted_tag_loss = self.lambda_tag * tag_loss
             loss = weighted_tag_loss if loss is None else loss + weighted_tag_loss
             components["loss_tag_bce"] = tag_loss.detach()
+            components['loss_tag_bce_weighted'] = weighted_tag_loss.detach()
+            if self.lambda_semantic_tag:
+                if semantic_tag_logits is None or semantic_tag_logits.shape != tag_logits.shape:
+                    raise ValueError('语义监督要求与视觉分类对齐的Qwen反馈分类logits')
+                semantic_loss = F.binary_cross_entropy_with_logits(
+                    semantic_tag_logits.float(), target.float(),
+                    pos_weight=None if pos_weight is None else pos_weight.float())
+                weighted_semantic = self.lambda_semantic_tag * semantic_loss
+                loss = loss + weighted_semantic
+                components['loss_semantic_tag_bce'] = semantic_loss.detach()
+                components['loss_semantic_tag_bce_weighted'] = weighted_semantic.detach()
         if loss is not None:
             components["loss_tag_total"] = loss.detach()
         return loss, components
@@ -538,6 +554,7 @@ class GroundedTwoPassOutput:
     loss_components: Dict[str, Tensor]
     generated_ids: Optional[Tensor]
     generated_text: Optional[List[str]]
+    semantic_tag_logits: Optional[Tensor] = None
 
 
 class GroundedTwoPassCollaborativeFramework(nn.Module):
@@ -569,6 +586,8 @@ class GroundedTwoPassCollaborativeFramework(nn.Module):
         pass1_input_builder: Optional[Pass1InputBuilder] = None,
         pass2_text_batch_builder: Optional[Pass2TextBatchBuilder] = None,
         text_decoder: Optional[TextDecoder] = None,
+        lambda_semantic_tag: float = 0.0,
+        semantic_defect_seed: int = 42,
     ) -> None:
         super().__init__()
         if not hasattr(vlm_model, "get_input_embeddings"):
@@ -638,7 +657,12 @@ class GroundedTwoPassCollaborativeFramework(nn.Module):
             lambda_kd=lambda_kd,
             lambda_align=lambda_align,
             lambda_text=lambda_text,
+            lambda_semantic_tag=lambda_semantic_tag,
         )
+        self.semantic_defect_head = None
+        if lambda_semantic_tag > 0:
+            from semantic_defect import make_semantic_defect_head
+            self.semantic_defect_head = make_semantic_defect_head(d_vl, semantic_defect_seed)
 
     def _tokenize_texts(self, texts: Sequence[str], device: torch.device) -> Dict[str, Tensor]:
         """将文本列表编码为模型输入 token。"""
@@ -927,12 +951,15 @@ class GroundedTwoPassCollaborativeFramework(nn.Module):
         text_hidden = hidden[:, self.num_prefix_tokens :, :]  # [B, L_text, D_vl]
         tag_feature = _masked_mean(text_hidden, score_attention_mask)  # [B, D_vl]
         tag_logits = self.tag_defect_head(evidence.fused_evidence).squeeze(-1)  # [B]
+        semantic_tag_logits = (self.semantic_defect_head(tag_feature).squeeze(-1)
+                               if self.semantic_defect_head is not None else None)
         text_loss = getattr(model_outputs, "loss", None)
         if target_batch is not None and text_loss is None:
             raise RuntimeError("传入 target_text 后 VLM 未返回语言模型 loss")
         tag_loss, components = self.loss_module.tag_objective(
             text_loss=text_loss,
             tag_logits=tag_logits,
+            semantic_tag_logits=semantic_tag_logits,
             has_defect=has_defect,
             tag_pos_weight=tag_pos_weight,
         )
@@ -978,6 +1005,7 @@ class GroundedTwoPassCollaborativeFramework(nn.Module):
             loss_components=components,
             generated_ids=generated_ids,
             generated_text=generated_text,
+            semantic_tag_logits=semantic_tag_logits,
         )
 
     def aggregate_tag_features(

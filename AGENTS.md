@@ -1,5 +1,23 @@
 # description21 项目长期约束
 
+## Qwen反馈表征缺陷监督单轮分叉（2026-12-18，最新授权）
+
+- 用户已明确要求实施第一个方案、跑一个新增epoch、推送GitHub并在服务器pull，通过Jupyter正式单元同步运行并保留指标。本次只从原sgin_aligned_v2 epoch1完整last分叉到累计epoch2，不接续旧epoch10，不追加epoch3。
+- 专用入口为`description21/run_semantic_feedback_epoch2.ipynb`。父断点仍为`/workspace/runs/description21/sgin_qwen_qformer_full_sgin_aligned_v2_f0_s42_20261206_232148_f6d977/checkpoints/grounded_fold0_20261206_232207/last`。SGIN全部冻结、训练Dropout和first_point增强保留、BN统计固定；A/B桥和LoRA继续训练。
+- 新增`semantic_defect_head`（LayerNorm＋Linear），直接读取A桥实际使用的答案前上下文均值`tag_feature`，用原25类真实has_defect监督。保持原池化、A/B结构、文本CE=1和原SGIN最终评分头；不同时加入属性门控、原生Qwen视觉或其他冻结方案。
+- 分类总预算固定0.3：原视觉BCE0.3改为视觉0.15＋语义BCE0.15。这是监督分配策略对照，不能声称视觉损失系数完全不变。使用`--lambda-tag 0.15 --lambda-semantic-tag 0.15 --freeze-sgin --fork-semantic-defect`；唯一声明配置变化为上述两个系数及freeze_sgin False→True。
+- 方法版本为`sgin_qwen_qformer_v2_semantic_defect_v1`；新增四个参数张量，父模型自定义状态只能缺少这四项。按保存的参数名恢复全部1023项原AdamW状态和原两组顺序，新头独立初始化；恢复constant调度、RNG和加载器状态。保留warmup_ratio0.01，实际恢复warmup_steps0/total_steps67，不重置优化器或静默容忍其他缺失。
+- 保留历史Val_Tag_F1作为视觉头指标，新增Val_Semantic_Tag_F1/Macro_F1/AP和仅训练集统计的Val_TrainPrior_Tag指标。所有25类参与指标，保存6700条验证Tag概率和268张图评分；语义分类F1仍不等于生成文字质量。训练先验不得使用验证标签，标签与参考描述不得进入反馈推理输入。
+- 新产物仍放`/app/trained_models/description21`，Notebook同步、SwanLab在线、逐轮指标和SGIN冻结哈希审计不变；best仍只按五属性平均QWK＋总分SROCC。继承epoch1的best没有语义头，保留其原架构，不冒称为新方法；本次新语义模型无论优劣均保存在last。完成后导出单轮JSON、比较CSV与上下文错配诊断。
+- 本节目前记录授权与实现协议，不表示已启动或完成；实际状态先查active_run.json与该Notebook，避免重复启动。
+- 实现已在隔离候选目录通过服务器71项CPU单元/回归测试，含反馈表征的参考答案不变性、语义监督到Qwen/B桥的梯度、全部原AdamW状态按名迁移与下一步更新等价、原SGIN前向及冻结回放；16个Notebook单元已完成语法检查。这些不等同真实7B训练已经启动或一轮完成。
+
+## 仅冻结ResNet十轮完成核实（2026-12-18）
+
+- `sgin_qwen_qformer_resnet_frozen_full_sgin_aligned_v2_f0_s42_resume_to_e10_20261217_091228_b77deb`已于2026-12-18 13:13:05北京时间正常完成，result为completed/exit_code0；新增epoch2—10九轮骨干哈希审计均通过。
+- best仍继承原epoch1。新增轮次中联合指标最高为epoch8：平均QWK0.8009032472、总分SROCC0.8987414435、联合1.6996446907、RMSE3.9049742222、Tag F1 0.7406162465；不能据此假称另外保存了epoch8完整模型。
+- last epoch10：平均QWK0.7978661646、总分SROCC0.8958943448、联合1.6937605094、RMSE3.8943779469、Tag F1 0.7536285821。没有超过旧全冻结SGIN主线的联合最佳结果，不将本分支覆盖为新的默认主模型。
+
 ## 仅冻结ResNet续训（2026-12-17，已实际启动）
 
 - 用户明确要求试验“冻结ResNet、图卷积继续训练”，接续此前同一epoch1断点对照的讨论，累计目标采用epoch10：继承旧专家主线已完成的epoch1，新训练epoch2—10共9轮，不重训epoch1、不追加epoch11。用户末句“如果”未写完，已异步询问是否有补充限制；在等待期间准备代码，若有补充及时遵循。

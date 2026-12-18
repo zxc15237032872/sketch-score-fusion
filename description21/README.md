@@ -1855,3 +1855,15 @@ python train_two_pass_baseline.py
 预检验证SSL加载和完整图片划分；正式单元同步运行并在线记录SwanLab。每轮实时保存 `epoch_metrics.json`、`val_scores_epochN.jsonl` 及完整best/last断点；结束后导出10份 `epochN_metrics.json` 和 `epochs1_10_metrics.csv`。best继续按五属性平均QWK＋总分SROCC选择。断线后先读取新根目录的active_run.json，不重复启动。
 
 本次已于北京时间2026-12-15 20:43在专用Notebook启动，实际目录为 `/app/trained_models/description21/sgin_qwen_qformer_sketchsiam_full_train10_full_sgin_aligned_v2_f0_s42_20261215_204345_443809`，SwanLab实验为 `https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/gbyb6p9j`。这是实际启动记录，不能视为10轮完成；先读取该目录和新根目录active_run.json。Jupyter中 `/workspace/trained_models` 只是指向 `/app/trained_models` 的查看快捷链接。
+
+## 新实验：Qwen反馈表征缺陷监督，新增一轮epoch2
+
+入口：[run_semantic_feedback_epoch2.ipynb](run_semantic_feedback_epoch2.ipynb)。从原`sgin_aligned_v2`的epoch1完整last独立分叉，累计目标2，只新增一轮；正式单元同步显示训练、全量验证、保存与SwanLab日志。
+
+SGIN全部冻结，保留训练Dropout和first_point增强、固定BN统计。A/B桥、Qwen LoRA继续训练；新增`semantic_defect_head`直接监督A桥实际接收的答案前Qwen上下文均值。原池化与桥结构不改，评分仍由原SGIN头输出。
+
+分类预算固定：原`0.3×视觉BCE`改为`0.15×视觉BCE＋0.15×语义BCE`，文本CE仍为1。新架构标识为`sgin_qwen_qformer_v2_semantic_defect_v1`，严格检查只新增四个参数张量；按参数名迁移全部原AdamW状态，仅新头状态从新开始，恢复原调度、RNG和加载器。
+
+保留`Val_Tag_F1`为视觉头指标，新增`Val_Semantic_Tag_F1`、`Val_Semantic_Tag_Macro_F1/AP`及训练集Tag先验基线；所有25类参与评价，不用分类F1代表生成文字质量。逐图评分、6700条Tag预测、冻结审计、反馈错配诊断和完整指标均保留。
+
+产物放`/app/trained_models/description21`，Notebook结束后导出`epoch2_semantic_defect_metrics.json`与`epoch2_semantic_defect_comparison.csv`。best仍仅由五属性平均QWK＋总分SROCC决定；若继承epoch1为best，它保持原架构、没有语义头，本次新增模型的完整权重在last。该入口不自动执行其他消融或追加epoch3。
