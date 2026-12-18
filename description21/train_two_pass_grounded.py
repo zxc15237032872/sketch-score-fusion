@@ -404,6 +404,7 @@ def prepare_image_evidence(
         pass1_texts.append(record.text)
     if hasattr(model, "prepare_sgin_evidence"):
         return {"pass1_texts": pass1_texts,
+                'tag_dimensions': plan['dimensions'],
                 **model.prepare_sgin_evidence(image_names, device)}
     f4, graph_nodes, sgin_scores = gather_grounded_two_pass_batch(
         teacher_cache,
@@ -881,6 +882,8 @@ def prepare_model(
                             freeze_sgin=getattr(args, 'freeze_sgin', False),
                             sgin_frozen_eval=getattr(args, 'sgin_frozen_eval', False),
                             freeze_sgin_backbone=getattr(args, 'freeze_sgin_backbone', False))
+        sgin_options.update(attribute_gated_feedback=getattr(args, 'attribute_gated_feedback', False),
+                            sgin_graph_only=getattr(args, 'sgin_graph_only', False), variant_seed=args.seed)
     framework = framework_class(
         **sgin_options,
         vlm_model=base_model,
@@ -1126,6 +1129,16 @@ def train_epoch(
 
         partial_freeze_metrics = (backbone_gradient_metrics(model)
                                  if getattr(model, 'freeze_sgin_backbone', False) else {})
+        if getattr(model, 'sgin_graph_only', False):
+            from followup_variants import graph_only_gradient_metrics
+            partial_freeze_metrics.update(graph_only_gradient_metrics(model))
+        if getattr(model, 'attribute_gated_feedback', False):
+            gradients = [p.grad for p in model.feedback.attribute_gate.parameters() if p.grad is not None]
+            if len(gradients) != 4:
+                raise RuntimeError('属性门控未收到完整梯度')
+            partial_freeze_metrics['attribute_gate_gradient_tensors'] = float(len(gradients))
+            partial_freeze_metrics['attribute_gate_gradient_norm'] = float(
+                sum(g.detach().float().square().sum() for g in gradients).sqrt())
         semantic_head = getattr(model, 'semantic_defect_head', None)
         if semantic_head is not None:
             gradients = [p.grad for p in semantic_head.parameters() if p.grad is not None]
@@ -1309,6 +1322,9 @@ def evaluate_epoch(
                     record.update(score_source=model.score_source,
                                   attributes_ordinal=score_output['ordinal_attributes'][i].cpu().tolist(),
                                   feedback_norm=float(score_output['feedback_norm'][i]))
+                    if 'attribute_gates' in score_output:
+                        record['attribute_gates'] = score_output['attribute_gates'][i].cpu().tolist()
+                        record['attribute_feedback_active'] = score_output['attribute_feedback_active'][i].cpu().tolist()
                 if 'initial_total' in evidence:
                     record.update(initial_sgin_total=float(evidence['initial_total'][i]),
                                   unconditioned_sgin_total=float(evidence['base_total'][i]))
@@ -1323,6 +1339,7 @@ def evaluate_epoch(
             for i, key in enumerate(image_keys):
                 positions = (image_indices == i).nonzero(as_tuple=False).flatten().tolist()
                 diagnostic_cache.append({'image_key': str(key), 'tag_names': [str(tags[j]) for j in positions],
+                    'tag_dimensions': [str(plan['dimensions'][j]) for j in positions],
                     'tag_features': all_tag_features[positions].detach().cpu(),
                     'graph_nodes': evidence['score_nodes'][i].detach().float().cpu(),
                     'gt_scores': gt_score_batch[i].tolist(), 'gt_total': float(gt_total_batch[i]),
@@ -1333,20 +1350,21 @@ def evaluate_epoch(
         gt_scores.append(gt_score_batch.float().cpu().numpy())
         gt_totals.append(gt_total_batch.float().cpu().numpy())
         tag_logits.append(torch.cat(batch_tag_logits, dim=0).float().cpu().numpy())
+        current_semantic = None
         if batch_semantic_logits:
             current_semantic = torch.cat(batch_semantic_logits).float().cpu().numpy()
             if len(current_semantic) != len(tags):
                 raise RuntimeError('语义分类预测必须覆盖全部Tag')
             semantic_logits.append(current_semantic)
-            if classification_records is not None:
-                visual = torch.cat(batch_tag_logits).float().sigmoid().cpu().tolist()
-                semantic = 1 / (1 + np.exp(-np.clip(current_semantic, -80, 80)))
-                priors = getattr(model, 'semantic_tag_priors', {})
-                for j, tag in enumerate(tags):
-                    classification_records.append({'image_key': str(image_keys[int(image_indices[j])]),
-                        'tag': str(tag), 'has_defect_gt': int(has_defects[j]),
-                        'visual_probability': visual[j], 'semantic_probability': float(semantic[j]),
-                        'train_prior_probability': priors.get(str(tag)), 'threshold': .5})
+        if classification_records is not None:
+            visual = torch.cat(batch_tag_logits).float().sigmoid().cpu().tolist()
+            semantic = None if current_semantic is None else 1 / (1 + np.exp(-np.clip(current_semantic, -80, 80)))
+            priors = getattr(model, 'semantic_tag_priors', {})
+            for j, tag in enumerate(tags):
+                classification_records.append({'image_key': str(image_keys[int(image_indices[j])]),
+                    'tag': str(tag), 'has_defect_gt': int(has_defects[j]),
+                    'visual_probability': visual[j], 'semantic_probability': None if semantic is None else float(semantic[j]),
+                    'train_prior_probability': priors.get(str(tag)), 'threshold': .5})
         tag_targets.append(has_defects.float().cpu().numpy())
 
     if not pred_scores:
@@ -1371,6 +1389,10 @@ def evaluate_epoch(
             probabilities = np.asarray([priors[tag] for tag in all_tag_names])
             prior_logits = np.log(probabilities) - np.log1p(-probabilities)
             metrics.update(classification_metrics(prior_logits, targets, all_tag_names, 'Val_TrainPrior_Tag'))
+    if getattr(model, 'attribute_gated_feedback', False) and prediction_records:
+        gate_values = np.asarray([r['attribute_gates'] for r in prediction_records])
+        for i, name in enumerate(['global'] + list(ATTRIBUTE_COLUMNS)):
+            metrics['Val_Attribute_Gate/' + name] = float(gate_values[:, i].mean())
     if initial_totals:
         target = np.concatenate(gt_totals)
         for label, predictions in (("Initial", initial_totals), ("Unconditioned", unconditioned_totals)):
@@ -1734,6 +1756,10 @@ def parse_args() -> argparse.Namespace:
                         help='对答案前Qwen反馈表征施加真实二值缺陷监督；默认关闭')
     parser.add_argument('--fork-semantic-defect', action='store_true',
                         help='显式新增语义头并迁移全部原状态；分类总预算保持不变')
+    parser.add_argument('--attribute-gated-feedback', action='store_true', help='按Tag维度路由A桥并门控残差')
+    parser.add_argument('--fork-attribute-feedback', action='store_true', help='从原epoch1显式迁移语义头及属性门控')
+    parser.add_argument('--sgin-graph-only', action='store_true', help='SGIN内部仅aag图网络可训练')
+    parser.add_argument('--fork-sgin-graph-only', action='store_true', help='独立改变SGIN图网络训练范围')
     parser.add_argument("--lambda-text", type=float, default=1.0,
                         help="文本生成 CE 系数；默认1保持历史训练行为")
     parser.add_argument("--fork-text-loss", action="store_true",
@@ -1788,6 +1814,15 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.attribute_gated_feedback and (args.lambda_semantic_tag <= 0 or args.interaction_mode != 'qformer'
+                                         or not args.freeze_sgin or args.disable_language_feedback):
+        raise ValueError('属性门控方案需要语义监督、完整A桥和冻结SGIN')
+    if args.sgin_graph_only and (args.freeze_sgin or args.freeze_sgin_backbone or args.sgin_frozen_eval
+                                or args.scoring_model != 'sgin'):
+        raise ValueError('图网络独立训练不兼容其他冻结范围')
+    for flag in (args.fork_attribute_feedback, args.fork_sgin_graph_only):
+        if flag and (not args.resume_checkpoint or args.eval_checkpoint):
+            raise ValueError('后续方案需要完整父断点且不能是仅评估模式')
     if not math.isfinite(args.lambda_semantic_tag) or args.lambda_semantic_tag < 0:
         raise ValueError('--lambda-semantic-tag 必须是有限非负数')
     if args.lambda_semantic_tag and args.scoring_model != 'sgin':
@@ -1969,7 +2004,7 @@ def main() -> None:
         model.semantic_tag_priors = prior_probabilities(tag_pos_records)
     if resume is not None:
         load_checkpoint_for_evaluation(model, str(resume['checkpoint']), args,
-                                       allow_semantic_fork=args.fork_semantic_defect)
+                                       allow_semantic_fork=args.fork_semantic_defect or args.fork_attribute_feedback)
     if args.eval_checkpoint:
         load_checkpoint_for_evaluation(model, args.eval_checkpoint, args)
         evaluation_dir = os.path.join(
@@ -2044,6 +2079,8 @@ def main() -> None:
           'effective_image_batch': args.batch_size * args.gradient_accumulation_steps,
           'optimizer_steps_per_epoch': batches_per_epoch,
           'sgin_frozen': args.freeze_sgin,
+              'sgin_graph_only': args.sgin_graph_only,
+              'attribute_gated_feedback': args.attribute_gated_feedback,
           'sgin_backbone_frozen': args.freeze_sgin_backbone,
           'sgin_frozen_eval': args.sgin_frozen_eval,
           'sgin_trainable_parameters': sum(p.numel() for p in model.sgin.parameters() if p.requires_grad) if args.scoring_model == 'sgin' else None,
@@ -2080,7 +2117,7 @@ def main() -> None:
                                                   "third_party/set_transformer/modules.py",
                                                    "third_party/set_transformer/models.py",
                                                     "sgin_qwen_framework.py", "SGIN/models/sgin_network.py",
-                                                  "query_bridges.py", "feedback_diagnostics.py", "text_scope_revision.py", "semantic_counterfactuals.py", "semantic_defect.py", "third_party/lavis_qformer/Qformer.py",
+                                                  "query_bridges.py", "feedback_diagnostics.py", "text_scope_revision.py", "semantic_counterfactuals.py", "semantic_defect.py", "followup_variants.py", "third_party/lavis_qformer/Qformer.py",
                                                     "third_party/lavis_qformer/UPSTREAM.json")},
                    "train_images": sorted(train_keys), "val_images": sorted(val_keys)},
                   file, ensure_ascii=False, indent=2)
@@ -2146,6 +2183,13 @@ def main() -> None:
             with open(os.path.join(run_dir, 'sgin_backbone_freeze_audit.json'), 'w') as file:
                 json.dump(backbone_freeze_audit, file, indent=2)
             print('[SGINBackboneFreeze] ' + json.dumps(backbone_freeze_audit), flush=True)
+        graph_only_audit = None
+        if args.sgin_graph_only:
+            from followup_variants import begin_graph_only_audit
+            graph_only_audit = begin_graph_only_audit(model, args.resume_checkpoint)
+            with open(os.path.join(run_dir, 'sgin_graph_only_audit.json'), 'w') as file:
+                json.dump(graph_only_audit, file, indent=2)
+            print('[SGINGraphOnly] ' + json.dumps(graph_only_audit), flush=True)
         for epoch in range(start_epoch, args.epochs + 1):
             train_losses, completed_steps = train_epoch(
                 model=model,
@@ -2173,8 +2217,8 @@ def main() -> None:
             )
             global_step += completed_steps
             prediction_records = []
-            classification_records = [] if args.lambda_semantic_tag else None
-            semantic_diagnostic_cache = [] if args.lambda_semantic_tag else None
+            classification_records = [] if args.lambda_semantic_tag or args.sgin_graph_only else None
+            semantic_diagnostic_cache = [] if args.lambda_semantic_tag or args.sgin_graph_only else None
             val_metrics, generations = evaluate_epoch(
                 model=model,
                 dataloader=val_loader,
@@ -2203,6 +2247,13 @@ def main() -> None:
                 finally:
                     with open(os.path.join(run_dir, 'sgin_backbone_freeze_audit.json'), 'w') as file:
                         json.dump(backbone_freeze_audit, file, indent=2)
+            if graph_only_audit is not None:
+                from followup_variants import update_graph_only_audit
+                try:
+                    update_graph_only_audit(model, graph_only_audit, epoch)
+                finally:
+                    with open(os.path.join(run_dir, 'sgin_graph_only_audit.json'), 'w') as file:
+                        json.dump(graph_only_audit, file, indent=2)
             with open(os.path.join(run_dir, f'feedback_diagnostics_epoch{epoch}.json'), 'w') as file:
                 json.dump(model.last_feedback_summary, file, indent=2)
             with open(os.path.join(run_dir, f'val_scores_epoch{epoch}.jsonl'), 'w', encoding='utf-8') as file:

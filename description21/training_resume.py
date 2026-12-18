@@ -18,13 +18,15 @@ _MUTABLE_OPTIONS = {
     'fork_text_loss', 'fork_freeze_sgin', 'fork_frozen_eval', 'fork_text_scope',
     'feedback_counterfactuals', 'fork_freeze_sgin_backbone',
     'fork_semantic_defect',
+    'fork_attribute_feedback', 'fork_sgin_graph_only',
 }
 
 
 def validate_resume_options(saved, current):
     """Changing model/data/loss/optimizer settings is a new experiment."""
     defaults = {'lambda_text': 1.0, 'freeze_sgin': False, 'sgin_frozen_eval': False,
-                'freeze_sgin_backbone': False, 'lambda_semantic_tag': 0.0}
+                'freeze_sgin_backbone': False, 'lambda_semantic_tag': 0.0,
+                'attribute_gated_feedback': False, 'sgin_graph_only': False}
     saved = {**defaults, **LEGACY_PROTOCOL_DEFAULTS, **saved}
     current = {**defaults, **LEGACY_PROTOCOL_DEFAULTS, **current}
     for options in (saved, current):
@@ -32,15 +34,22 @@ def validate_resume_options(saved, current):
             raise ValueError('冻结整个SGIN与只冻结ResNet互斥')
         if options['sgin_frozen_eval'] and options['freeze_sgin_backbone']:
             raise ValueError('只冻结ResNet时保留非骨干SGIN训练模式')
+        if options['sgin_graph_only'] and (options['freeze_sgin'] or options['freeze_sgin_backbone'] or options['sgin_frozen_eval']):
+            raise ValueError('图网络独立训练不能混用其他冻结范围')
         if options['sgin_weight_decay'] is None:
             options['sgin_weight_decay'] = options.get('weight_decay')
     differences = [key for key, value in saved.items()
                    if key not in _MUTABLE_OPTIONS and current.get(key) != value]
     changes = {}
     forks = ('fork_text_loss', 'fork_freeze_sgin', 'fork_frozen_eval', 'fork_text_scope',
-             'fork_freeze_sgin_backbone', 'fork_semantic_defect')
+             'fork_freeze_sgin_backbone', 'fork_semantic_defect', 'fork_attribute_feedback', 'fork_sgin_graph_only')
     if sum(bool(current.get(k)) for k in forks) > 1:
         raise ValueError('一次只能执行一种已声明的分叉对照')
+    for flag, gated in (('fork_attribute_feedback', True), ('fork_sgin_graph_only', False)):
+        if current.get(flag):
+            from followup_variants import validate_followup_fork
+            changes = validate_followup_fork(saved, current, differences, gated)
+            differences = []
     if current.get('fork_semantic_defect'):
         from semantic_defect import validate_semantic_fork
         changes = validate_semantic_fork(saved, current, differences)

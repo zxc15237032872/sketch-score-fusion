@@ -1,5 +1,18 @@
 # description21 项目长期约束
 
+## 两项后续epoch2串行队列（2026-12-18，最新明确授权）
+
+- 用户已明确要求当前实验结束后自动运行两个方案：先“按属性选择与门控的A桥反馈”，再“SGIN内部只训练图网络”。两项都独立从原sgin_aligned_v2 epoch1完整last开始，累计目标2，各只新增一轮；不从当前语义实验的epoch2或上一方案续接，不追加epoch3。
+- 入口为`description21/run_followup_epoch2_queue.ipynb`，执行器`followup_epoch2_queue.py`。在Notebook正式单元同步等待并运行；等待当前语义实验`..._20261218_195835_9f6db7/run.json`完成、exit_code0、完整last/epoch_metrics以及Notebook比较CSV、协议和parent_audit全部导出后才启动。前置失败、其他任务插入、后续任一方案失败/中断均停止剩余队列，不自动重跑。
+- 新源码放独立快照目录`/workspace/experiment_versions/followup_epoch2_v1_20261218/description21`，不能覆盖当前PID34745使用的`/workspace/description21`源码，包括其结束时才导入的诊断模块。新Notebook可放原运行目录供Jupyter打开，实际子进程使用独立快照；部署前后核对当前split_manifest内全部源码哈希不变。
+- 属性门控方案在原epoch1独立分叉，SGIN全部冻结、语义BCE0.15＋视觉BCE0.15、文本CE1。保留原六节点完整Q-Former自注意力，cross-attention使用按Tag维度的[B,6,T]掩码：global读全部，构图/质感/明暗/结构对应节点直接读各自维度；艺术感染力及无对应Tag节点残差严格为0。保留间接跨节点信息，不能宣称严格属性隔离。sigmoid门控以0.5初始化，父epoch1的反馈投影已非零，初始函数会改变；这是显式结构分叉。
+- 使用`--attribute-gated-feedback --fork-attribute-feedback --freeze-sgin --lambda-tag 0.15 --lambda-semantic-tag 0.15`。架构`sgin_qwen_qformer_v2_semantic_defect_v1_attr_gated_v1`；只新增语义头和门控八个参数张量，全部1023项原AdamW状态按名迁移，其余模型、调度、RNG及加载器完整恢复。不得静默容忍其他缺失。
+- 图网络方案保持原视觉BCE0.3、文本CE1，不加语义头或门控；`--sgin-graph-only --fork-sgin-graph-only`，仅sgin.aag可训练（实际完整SGIN约656640参数），SGIN其他部分含融合、属性模块和原评分头全部冻结。A/B桥、LoRA和视觉分类头继续训练；保留原两组AdamW及全部状态。每步检查aag梯度存在、冻结部分无梯度，逐轮审计非aag所有参数和缓冲区哈希不变。
+- 两项保持原002数据、Fold0/seed42、batch1×累积16、67次更新、first_point增强、训练Dropout、固定BN统计，warmup_ratio0.01并恢复实际warmup_steps0/total_steps67。最终评分仍由原SGIN头输出，best唯一规则仍为五属性平均QWK＋总分SROCC。继承epoch1仍是原架构历史best，新模型完整权重始终保存在各自last。
+- 每项保留逐轮指标、268张图评分、6700条Tag预测、反馈错配诊断和SwanLab在线日志；额外记录门控有效值及冻结范围审计。序列状态与比较表位于`/app/trained_models/description21/followup_queues/semantic_followups_20261218/`，包括原epoch1、旧全冻结epoch2、当前语义监督epoch2及两项新结果；不能将缺少的语义F1填为0或代表文本质量。
+- 目前此节为授权和实现协议；是否已实际排队必须查看该queue.json及Notebook，不根据文件存在就冒称已运行。禁止重复创建同名队列或同时启动13组消融。
+- 后续变体与队列已在隔离候选目录通过86项服务器CPU单元/回归测试，含属性掩码、门控梯度、艺术感染力零残差、Tag排列不变性、八项新参数迁移、GCN冻结补集审计、诊断重放和串行成功/失败路径；12个队列Notebook单元已编译。这不代表两个真实7B训练已经开始。
+
 ## Qwen反馈表征缺陷监督单轮分叉（2026-12-18，最新授权）
 
 - 用户已明确要求实施第一个方案、跑一个新增epoch、推送GitHub并在服务器pull，通过Jupyter正式单元同步运行并保留指标。本次只从原sgin_aligned_v2 epoch1完整last分叉到累计epoch2，不接续旧epoch10，不追加epoch3。

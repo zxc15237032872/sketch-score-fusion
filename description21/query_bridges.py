@@ -80,7 +80,8 @@ class QFormerGraphFeedback(nn.Module):
     """
 
     def __init__(self, d_sgin, d_vl, *, hidden_dim=256, layers=12, heads=8,
-                 cross_attention_freq=2, dropout=.1, strength=.1):
+                 cross_attention_freq=2, dropout=.1, strength=.1,
+                 attribute_gated=False, gate_seed=42):
         super().__init__()
         self.qformer = build_qformer(hidden_dim, layers, heads, cross_attention_freq, dropout)
         self.node_projection = nn.Sequential(nn.LayerNorm(d_sgin), nn.Linear(d_sgin, hidden_dim))
@@ -92,8 +93,12 @@ class QFormerGraphFeedback(nn.Module):
         nn.init.zeros_(self.output_projection.bias)
         self.strength = float(strength)
         self.last_cross_layer = max(i for i in range(layers) if i % cross_attention_freq == 0)
+        self.attribute_gate = None
+        if attribute_gated:
+            from followup_variants import make_attribute_gate
+            self.attribute_gate = make_attribute_gate(d_sgin, gate_seed)
 
-    def forward(self, tag_features, image_indices, graph_nodes):
+    def forward(self, tag_features, image_indices, graph_nodes, tag_dimensions=None):
         count = len(graph_nodes)
         if tag_features.ndim != 2 or image_indices.ndim != 1 or len(image_indices) != len(tag_features):
             raise ValueError('Expected Tag features [T,D] and image indices [T]')
@@ -107,13 +112,25 @@ class QFormerGraphFeedback(nn.Module):
         padded = pad_sequence(bags, batch_first=True)
         lengths = torch.tensor([len(p) for p in positions], device=tag_features.device)
         mask = torch.arange(padded.shape[1], device=padded.device)[None] < lengths[:, None]
+        active = None
+        if self.attribute_gate is not None:
+            if tag_dimensions is None:
+                raise ValueError('属性门控要求与Tag表征对齐的维度元数据')
+            from followup_variants import attribute_memory_mask
+            mask, active = attribute_memory_mask(positions, tag_dimensions, mask)
         memory = self.language_projection(padded)
         queries = self.node_projection(graph_nodes) + self.node_roles
         output = self.qformer(query_embeds=queries, encoder_hidden_states=memory,
                               encoder_attention_mask=mask.long(), output_attentions=True,
                               use_cache=False, return_dict=True)
         scale = graph_nodes.detach().float().square().mean(-1, keepdim=True).add(1e-6).sqrt()
-        delta = self.strength * scale * self.output_projection(output.last_hidden_state).tanh()
+        projected = self.output_projection(output.last_hidden_state)
+        delta = self.strength * scale * projected.tanh()
+        if self.attribute_gate is not None:
+            gate = self.attribute_gate(torch.cat([graph_nodes, projected], dim=-1)).sigmoid()
+            delta = delta * gate * active
+            self.last_attribute_gates = gate.detach()
+            self.last_attribute_active = active.detach()
         # Original implementation returns cache tuples for non-cross layers;
         # select an actual cross-attention layer, rather than the final tuple.
         attention = output.cross_attentions[self.last_cross_layer].mean(1)

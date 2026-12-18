@@ -63,6 +63,8 @@ def run_counterfactuals(model, cache, device, seed=42):
             for i, item in enumerate(cache):
                 nodes = item['graph_nodes'].unsqueeze(0).to(device)
                 evidence = {'score_nodes': nodes}
+                if getattr(model, 'attribute_gated_feedback', False):
+                    evidence['tag_dimensions'] = item['tag_dimensions']
                 with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == 'cuda'):
                     if condition == 'no_feedback':
                         features = nodes

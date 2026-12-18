@@ -51,7 +51,8 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
                  qformer_heads=8, qformer_cross_attention_freq=2, qformer_dropout=.1,
                  visual_bridge=True, sgin_attr_weight=1., sgin_total_weight=.02,
                  sgin_label_smoothing=.05, sgin_train_augmentation='none', freeze_sgin=False,
-                 sgin_frozen_eval=False, freeze_sgin_backbone=False, **kwargs):
+                 sgin_frozen_eval=False, freeze_sgin_backbone=False,
+                 attribute_gated_feedback=False, sgin_graph_only=False, variant_seed=42, **kwargs):
         super().__init__(**kwargs)
         # No independently fitted score head on Qwen hidden states.
         del self.score_head, self.total_score_head
@@ -62,6 +63,12 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
         if self.semantic_defect_head is not None:
             from semantic_defect import ARCH_SUFFIX
             self.architecture += ARCH_SUFFIX
+        self.attribute_gated_feedback = bool(attribute_gated_feedback)
+        if self.attribute_gated_feedback:
+            if self.semantic_defect_head is None or interaction_mode != 'qformer':
+                raise ValueError('属性门控方案要求Q-Former与语义缺陷监督')
+            from followup_variants import GATED_SUFFIX
+            self.architecture += GATED_SUFFIX
         self.score_source = "sgin.attr_heads+sgin.total_head"
         if list(sgin_model.attr_names) != list(ATTR_ORDER):
             raise ValueError("SGIN attribute order differs from the training targets")
@@ -70,15 +77,21 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
         self.initial_sgin = copy.deepcopy(sgin_model).requires_grad_(False).eval()
         self.freeze_sgin = bool(freeze_sgin)
         self.freeze_sgin_backbone = bool(freeze_sgin_backbone)
+        self.sgin_graph_only = bool(sgin_graph_only)
         self.sgin_frozen_eval = bool(sgin_frozen_eval)
         if self.freeze_sgin and self.freeze_sgin_backbone:
             raise ValueError('冻结整个SGIN与只冻结ResNet互斥')
         if self.sgin_frozen_eval and not self.freeze_sgin:
             raise ValueError('SGIN固定eval模式要求冻结其全部参数')
+        if self.sgin_graph_only and (self.freeze_sgin or self.freeze_sgin_backbone or self.sgin_frozen_eval):
+            raise ValueError('SGIN图网络独立训练不能混用其他冻结范围')
         if self.freeze_sgin:
             self.sgin.requires_grad_(False)
         elif self.freeze_sgin_backbone:
             self.sgin.backbone.requires_grad_(False)
+        elif self.sgin_graph_only:
+            self.sgin.requires_grad_(False)
+            self.sgin.aag.requires_grad_(True)
         # Keep the original training augmentation and dropout schedule. BN
         # statistics remain fixed below; eval predictions are deterministic.
         self.language_feedback = bool(language_feedback)
@@ -94,7 +107,9 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
             # SetTransformer decoder or independent Qwen score head is retained.
             del self.tag_set_aggregator
             self.feedback = QFormerGraphFeedback(self.d_sgin, self.d_vl,
-                                                 strength=feedback_strength, **settings)
+                                                 strength=feedback_strength,
+                                                 attribute_gated=self.attribute_gated_feedback,
+                                                 gate_seed=variant_seed, **settings)
             self.soft_prompt_adapter = QFormerVisualPrompt(
                 self.d_sgin, self.d_vl, self.num_prefix_tokens, enabled=visual_bridge, **settings)
         else:
@@ -159,7 +174,11 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
             raise ValueError('Q-Former graph queries require matching live SGIN image nodes')
         nodes = score_evidence['score_nodes']
         if self.language_feedback:
-            conditioned, _, weights = self.feedback(tag_features, image_indices, nodes)
+            if self.attribute_gated_feedback:
+                conditioned, _, weights = self.feedback(tag_features, image_indices, nodes,
+                                                        score_evidence.get('tag_dimensions'))
+            else:
+                conditioned, _, weights = self.feedback(tag_features, image_indices, nodes)
         else:
             conditioned = nodes + tag_features.sum() * 0.
             weights = tag_features.new_zeros((len(tag_features), 6))
@@ -193,8 +212,13 @@ class SGINQwenCollaborativeFramework(GroundedTwoPassCollaborativeFramework):
     def predict_image_outputs(self, image_features, score_evidence=None):
         attrs, total, logits, delta = self._score(image_features, score_evidence)
         hard = 1 + (logits.float().clamp(-12., 12.).sigmoid() > .5).sum(-1)
-        return {'attributes': attrs, 'total': total, 'ordinal_attributes': hard,
-                'feedback_norm': delta.float().square().mean((1, 2)).sqrt()}
+        output = {'attributes': attrs, 'total': total, 'ordinal_attributes': hard,
+                  'feedback_norm': delta.float().square().mean((1, 2)).sqrt()}
+        if self.attribute_gated_feedback:
+            output['attribute_gates'] = (self.feedback.last_attribute_gates
+                                         * self.feedback.last_attribute_active).squeeze(-1)
+            output['attribute_feedback_active'] = self.feedback.last_attribute_active.squeeze(-1)
+        return output
 
     def compute_image_score_loss(self, tag_features, image_indices, num_images,
                                  gt_scores, gt_total_scores, teacher_scores=None,

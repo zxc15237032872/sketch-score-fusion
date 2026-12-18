@@ -1869,3 +1869,14 @@ SGIN全部冻结，保留训练Dropout和first_point增强、固定BN统计。A/
 产物放`/app/trained_models/description21`，Notebook结束后导出`epoch2_semantic_defect_metrics.json`与`epoch2_semantic_defect_comparison.csv`。best仍仅由五属性平均QWK＋总分SROCC决定；若继承epoch1为best，它保持原架构、没有语义头，本次新增模型的完整权重在last。该入口不自动执行其他消融或追加epoch3。
 
 2026-12-18 19:58:35（北京时间）已在专用Notebook正式单元13启动，运行目录`/app/trained_models/description21/sgin_qwen_qformer_semantic_defect_frozen_sgin_full_sgin_aligned_v2_f0_s42_resume_to_e2_20261218_195835_9f6db7`，PID34745，`execution_mode=notebook`；[SwanLab在线实验](https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/bclkmflq)，实际训练代码提交`63d73d0`。71项服务器CPU测试通过；实际启动已确认恢复全部1023项原AdamW状态与RNG、SGIN可训练参数0、只新增语义头四个参数张量。此处记录启动，不表示新增epoch2已经完成；先读本目录的结果与active_run.json，不重复启动。
+
+## 当前实验完成后的两个独立epoch2方案
+
+[run_followup_epoch2_queue.ipynb](run_followup_epoch2_queue.ipynb)在正式单元同步等待当前语义监督试验完整成功及Notebook导出，然后依次运行：
+
+1. **属性选择与门控A桥**：SGIN全冻结，保留语义/视觉BCE各0.15。完整Q-Former的属性查询直接读取本维度Tag，全局查询读取全部Tag；六节点自注意力保留。艺术感染力及缺少对应Tag的节点不加残差。sigmoid门控初始化0.5，新语义头及门控共八个参数张量从新状态开始，其余原模型及1023项AdamW状态完整恢复。
+2. **SGIN内部只训练图网络**：保持原视觉BCE0.3，不加新语义头或门控。只有sgin.aag可训练，其他SGIN参数及缓冲区保持不变；A/B桥、LoRA和原视觉分类头继续训练。
+
+两项都独立恢复原epoch1完整last，累计目标2，各只新增一轮，不从当前或彼此的epoch2续接。相同Fold0/seed42、数据、增强、优化参数、SwanLab在线和原SGIN评分头；best仍仅按五属性平均QWK＋总分SROCC选择。新代码使用独立快照目录，不覆盖正在运行的实验代码。
+
+任一前置或后续任务失败即停止，队列拒绝同名重复启动。每项保存完整指标、权重、逐图评分、全Tag预测及诊断；统一比较表与队列状态放`/app/trained_models/description21/followup_queues/semantic_followups_20261218/`。文件准备完成不等于已经实际排队，应读取queue.json及Notebook执行状态。

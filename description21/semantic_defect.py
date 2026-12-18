@@ -41,16 +41,21 @@ def validate_custom_state_migration(model, saved, allow_fork=False):
     actual = set(saved['custom_state'])
     missing, extra = expected - actual, actual - expected
     if allow_fork:
-        new = {k for k in expected if k.startswith(HEAD_PREFIX)}
+        from followup_variants import GATE_PREFIX, GATED_SUFFIX
+        gated = getattr(model, 'attribute_gated_feedback', False)
+        prefixes = (HEAD_PREFIX, GATE_PREFIX) if gated else (HEAD_PREFIX,)
+        new = {k for k in expected if k.startswith(prefixes)}
+        suffix = ARCH_SUFFIX + (GATED_SUFFIX if gated else '')
         if (not new or missing != new or extra
-                or saved['architecture'] + ARCH_SUFFIX != model.architecture
-                or saved.get('args', {}).get('lambda_semantic_tag', 0) != 0):
+                or saved['architecture'] + suffix != model.architecture
+                or saved.get('args', {}).get('lambda_semantic_tag', 0) != 0
+                or saved.get('args', {}).get('attribute_gated_feedback', False)):
             raise ValueError('语义头迁移存在未声明的模型差异')
         digest = hashlib.sha256()
         for name in sorted(new):
             value = model.state_dict()[name].detach().cpu().contiguous()
             digest.update(name.encode()); digest.update(value.numpy().tobytes())
-        return {'migration': 'semantic_defect_v1', 'restored_custom_tensors': len(actual),
+        return {'migration': 'attribute_gated_v1' if gated else 'semantic_defect_v1', 'restored_custom_tensors': len(actual),
                 'new_parameter_names': sorted(new), 'new_head_initial_sha256': digest.hexdigest()}
     if saved['architecture'] != model.architecture or missing or extra:
         raise ValueError('Checkpoint architecture/custom heads differ from model')
@@ -67,6 +72,9 @@ def migrate_optimizer_state(bundle, optimizer, model):
     mapping = {id(p): n for n, p in model.named_parameters()}
     current_names = [[mapping[id(p)] for p in g['params']] for g in optimizer.param_groups]
     current_state = optimizer.state_dict()
+    from followup_variants import GATE_PREFIX
+    prefixes = ((HEAD_PREFIX, GATE_PREFIX) if getattr(model, 'attribute_gated_feedback', False)
+                else (HEAD_PREFIX,))
     if len(names) != len(current_names):
         raise ValueError('语义头迁移不得改变原优化器分组数')
     migrated, groups, new_names, all_old_ids = {}, [], [], []
@@ -74,7 +82,7 @@ def migrate_optimizer_state(bundle, optimizer, model):
             names, old['param_groups'], current_names, current_state['param_groups']):
         if len(old_names) != len(old_group['params']) or len(set(old_names)) != len(old_names):
             raise ValueError('父优化器参数名或顺序记录无效')
-        if [n for n in new_names_group if not n.startswith(HEAD_PREFIX)] != old_names:
+        if [n for n in new_names_group if not n.startswith(prefixes)] != old_names:
             raise ValueError('原优化器参数顺序或范围发生变化')
         by_name = dict(zip(old_names, old_group['params']))
         all_old_ids.extend(old_group['params'])
@@ -83,15 +91,15 @@ def migrate_optimizer_state(bundle, optimizer, model):
                 old_id = by_name[name]
                 if old_id in old['state']:
                     migrated[new_id] = old['state'][old_id]
-            elif name.startswith(HEAD_PREFIX):
+            elif name.startswith(prefixes):
                 new_names.append(name)
             else:
                 raise ValueError('出现未声明的新优化器参数')
         groups.append({**old_group, 'params': new_group['params']})
     expected_new = {n for n, p in model.named_parameters()
-                    if n.startswith(HEAD_PREFIX) and p.requires_grad}
-    if set(new_names) != expected_new or len(new_names) != 4:
-        raise ValueError('语义头新参数必须恰好为LayerNorm和Linear的四个张量')
+                    if n.startswith(prefixes) and p.requires_grad}
+    if set(new_names) != expected_new or len(new_names) != 4 * len(prefixes):
+        raise ValueError('只允许为声明的语义头/门控LayerNorm+Linear新增状态')
     if set(old['state']) - set(all_old_ids) or len(migrated) != len(old['state']):
         raise ValueError('不能丢失任何原AdamW状态')
     return {'state': migrated, 'param_groups': groups}, {
