@@ -217,6 +217,16 @@ def _interrupt_child(process) -> None:
                 pass
 
 
+def _archive_completed_result(run_dir):
+    # Keep this optional reporting step separate from the training exit status.
+    try:
+        from experiment_results import archive_after_run
+        archive_after_run(run_dir)
+    except Exception as error:
+        print(f'实验总览写入失败：{type(error).__name__}: {error}；请查看原始运行目录。',
+              file=sys.stderr, flush=True)
+
+
 def _run_in_notebook(record, manifest, lock, env):
     """Keep the notebook cell busy and tee the child's original output to disk."""
     child_env = dict(os.environ if env is None else env)
@@ -287,6 +297,7 @@ def _run_in_notebook(record, manifest, lock, env):
             'state': 'stopped' if stopped.is_set() else ('completed' if code == 0 else 'failed'),
             'exit_code': code, 'finished_at': dt.datetime.now(dt.timezone.utc).isoformat(),
         })
+        _archive_completed_result(manifest.parent)
     status = run_status(manifest)
     print('\n训练单元结束：' + status['state'], flush=True)
     if code and not stopped.is_set():
@@ -363,6 +374,7 @@ def _worker(manifest: Path) -> int:
         "state": "stopped" if requested else ("completed" if code == 0 else "failed"),
         "exit_code": code, "finished_at": dt.datetime.now(dt.timezone.utc).isoformat(),
     })
+    _archive_completed_result(manifest.parent)
     return code
 
 

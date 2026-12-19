@@ -1,5 +1,9 @@
 # description21：SGIN 评分与 Qwen 缺陷描述
 
+2026-12-19 新增固定实验结果总账：服务器`/app/trained_models/description21/experiment_results/EXPERIMENT_RESULTS.md`。每次正常结束后自动追加；无需再从聊天重新拼表。`experiments.csv`对照每个实验的最后新增轮次，`epoch_metrics.csv`保留每轮全部指标及inherited/new标记，`results.jsonl`是带来源哈希的追加历史。视觉/语义分类F1分开记录，缺失留空；评分best仍按五属性平均QWK＋总分SROCC，最佳指标不代表对应轮次的完整权重一定保留。
+
+采集器只用Python标准库，同时扫描新旧训练根目录。手动刷新：`python experiment_results.py`；持续采集：`python -u experiment_results.py --watch --interval 60`，同目录只允许一个采集进程。新runner在训练结束时也自动刷新；采集错误不改变训练退出状态，详情见`report_status.json`。运行中的旧版不可变源码由独立采集进程覆盖；服务器或容器重启后需恢复采集进程，新的runner结束回调仍然有效。来源冲突保留原归档并显示待核查，不静默改历史数据。
+
 2026-12-17 新授权对照：[run_frozen_resnet_to_epoch10.ipynb](run_frozen_resnet_to_epoch10.ipynb)。从旧完整专家主线的epoch1完整last恢复，继承epoch1，新训练epoch2—10；仅冻结ResNet骨干，SGIN融合/属性/GCN/原评分头继续训练。使用`--freeze-sgin-backbone --fork-freeze-sgin-backbone`，与冻结整个SGIN互斥；普通续训禁止悄悄改变此范围。保留全部原AdamW组及状态、constant调度、RNG、Fold0/seed42、002标注、原损失、first_point增强和训练Dropout，全部BN运行统计固定，学习率仍为SGIN非骨干1e-5/桥8e-5。
 
 该入口在正式Notebook单元同步训练、SwanLab在线，不同时启动消融队列。每步检查ResNet无梯度、GCN及原评分头收到梯度；`sgin_backbone_freeze_audit.json`每轮核对骨干参数/缓冲区哈希不变，并记录图网络和评分头哈希变化。产物仍位于`/app/trained_models/description21`；保留逐轮指标/逐图评分/日志/best/last，完成后导出epochs1_10_metrics.csv和epochs2_10_metrics.csv。继承epoch1与新训练轮次分开标注，best仍只按五属性平均QWK＋总分SROCC选。

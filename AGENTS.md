@@ -1,5 +1,13 @@
 # description21 项目长期约束
 
+## 实验结果持续归档（2026-12-19，用户明确要求）
+
+- 每次实验正常完成后自动追加到固定总账，不能只在聊天中给结果。固定目录为`/app/trained_models/description21/experiment_results/`，阅读入口`EXPERIMENT_RESULTS.md`，实验末轮对照`experiments.csv`，各轮全部指标`epoch_metrics.csv`；不可变历史追加到`results.jsonl`。
+- 采集器`description21/experiment_results.py`同时扫描历史`/workspace/runs/description21`和新产物根目录；只根据completed/exit_code0及实际epoch_metrics归档。原文件、父断点、划分/配置哈希、SwanLab与实际保留的best/last路径一起记录。无结束记录、失败、smoke或只读诊断须单独标注，不能冒充完整验证结果。
+- 续训必须依据resume_manifest标识继承轮次和本次新增轮次；表格统一展示本次最后一轮，另列本次联合最佳和历史best是否继承。best仍只按五属性平均QWK＋总分SROCC。视觉与语义F1分别记录，缺失留空，不能当成文字质量。相同划分不等同严格单变量实验。
+- 同一运行幂等归档，不重复追加；若已归档来源变化则保留旧值并报告冲突，不静默重写。CSV和Markdown可从总账重建；原始指标及权重不搬动。
+- 已在新的experiment_runner中接入结束回调。当前运行的4cbac9b隔离快照不得热更新，须通过独立的轻量结果采集进程覆盖当前队列和旧Notebook；该进程只扫描结果，不提交训练任务。实际部署与进程存活应查report_status.json与watcher.json，不能仅凭代码存在冒称自动采集已启动。
+
 ## 两项后续epoch2串行队列（2026-12-18，最新明确授权）
 
 - 用户已明确要求当前实验结束后自动运行两个方案：先“按属性选择与门控的A桥反馈”，再“SGIN内部只训练图网络”。两项都独立从原sgin_aligned_v2 epoch1完整last开始，累计目标2，各只新增一轮；不从当前语义实验的epoch2或上一方案续接，不追加epoch3。
