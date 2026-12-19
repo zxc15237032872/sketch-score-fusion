@@ -12,6 +12,14 @@
 - 每项保留逐轮指标、268张图评分、6700条Tag预测、反馈错配诊断和SwanLab在线日志；额外记录门控有效值及冻结范围审计。序列状态与比较表位于`/app/trained_models/description21/followup_queues/semantic_followups_20261218/`，包括原epoch1、旧全冻结epoch2、当前语义监督epoch2及两项新结果；不能将缺少的语义F1填为0或代表文本质量。
 - 目前此节为授权和实现协议；是否已实际排队必须查看该queue.json及Notebook，不根据文件存在就冒称已运行。禁止重复创建同名队列或同时启动13组消融。
 - 后续变体与队列已在隔离候选目录通过86项服务器CPU单元/回归测试，含属性掩码、门控梯度、艺术感染力零残差、Tag排列不变性、八项新参数迁移、GCN冻结补集审计、诊断重放和串行成功/失败路径；12个队列Notebook单元已编译。这不代表两个真实7B训练已经开始。
+- 2026-12-18已完成代码推送、服务器pull和独立快照部署（代码提交`4cbac9b`），但当晚网络断连，队列未实际激活。2026-12-19恢复平台Notebook入口后，已通过专用Notebook正式单元9实际激活队列；Jupyter工作区为`followup-epoch2-20261218`，内核`dc709276-88d4-46e9-b788-6f1aa895cdc1`处于busy。该状态不是仅保存了Notebook文件。
+- 属性门控方案已于2026-12-19 11:17:04（北京时间）实际启动，运行目录`/app/trained_models/description21/followup_attribute_gated_f0_s42_to_e2_20261219_111704_9b466d`，PID36822，execution_mode=notebook；SwanLab在线`https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/h660qjn7`。实际恢复1518个原自定义张量、1023项原AdamW状态和完整RNG；仅语义头及门控八项新参数独立初始化，SGIN可训练参数0、哈希仍为e2fe15ff6c899d5fc4c3d81d7cb03a4900ed9260f5c8f30a0c72392a352b06fc。
+- 当前队列state=running，attribute_gated=running、sgin_graph_only=pending。执行器在start_training同步返回后才写stage.run_dir，因此运行阶段该字段可能暂为空，应同时读active_run.json定位实际PID和日志，不能据空字段误判未启动。后续第二项只在第一项完整成功、验证和审计通过后自动启动；此处不表示两个新增epoch2已完成。
+
+## 2026-12-19连接与代理绕过恢复
+
+- Windows当前ProxyOverride与Clash Verge持久system_proxy_bypass是两层设置。已通过Clash Verge 1.7.7的“系统代理设置”界面保存精确域名`lab-jupyter-31007.tail487e12.ts.net`，核实verge.yaml已持久包含该域名、use_default_bypass=true、enable_system_proxy=true，Windows有效列表也包含该域名。配置路径为用户Roaming目录下`io.github.clash-verge-rev.clash-verge-rev/verge.yaml`；不存储或打印控制接口secret。
+- 直接访问Jupyter路径可能被平台跳转至/notebooks；平台登录有效不等于Notebook网关入口已激活。已在工作台仅点击用户“李晓慧_测试”、端口31007这一行的“打开”，恢复Jupyter会话；没有停止、重启或重新分配容器。
 
 ## Qwen反馈表征缺陷监督单轮分叉（2026-12-18，最新授权）
 
@@ -26,6 +34,7 @@
 - 实现已在隔离候选目录通过服务器71项CPU单元/回归测试，含反馈表征的参考答案不变性、语义监督到Qwen/B桥的梯度、全部原AdamW状态按名迁移与下一步更新等价、原SGIN前向及冻结回放；16个Notebook单元已完成语法检查。这些不等同真实7B训练已经启动或一轮完成。
 - 已于2026-12-18 19:58:35（北京时间）通过上述专用Notebook正式单元13实际启动，运行目录`/app/trained_models/description21/sgin_qwen_qformer_semantic_defect_frozen_sgin_full_sgin_aligned_v2_f0_s42_resume_to_e2_20261218_195835_9f6db7`，PID34745，execution_mode=notebook，日志train.log；SwanLab在线`https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/bclkmflq`，实际训练代码提交`63d73d0`。先查该目录与active_run.json，不重复启动，不把旧ResNet试验completed误认成本轮已结束。
 - 实际7B启动日志核实恢复1518个原自定义状态张量，仅新增语义头四个参数；按名恢复全部1023项原AdamW状态及原两组，rng_restored=true，completed_epoch1/next_epoch2/target_epoch2/global_step67。SGIN可训练参数0，起始完整哈希仍为`e2fe15ff6c899d5fc4c3d81d7cb03a4900ed9260f5c8f30a0c72392a352b06fc`；新语义头初始SHA256为`72687dbc7b5447e6e834129c66a7e2f809272526dd1ab9e7951f5580c925d242`。已处理首批训练图片，此处只是启动证据，尚无新增epoch2验证结果。
+- 该语义监督单轮实验后来已于2026-12-18 23:05:59（北京时间）正常结束，result.json为completed/exit_code0；2026-12-19队列已核验完整last、epoch_metrics及Notebook比较CSV/协议/parent_audit导出齐全。其指标以原目录epoch2_semantic_defect_metrics.json和比较CSV为准，不把这条完成记录当作两项后续方案已经完成。
 
 ## 仅冻结ResNet十轮完成核实（2026-12-18）
 
