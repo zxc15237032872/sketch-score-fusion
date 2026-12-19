@@ -1,5 +1,9 @@
 # description21：SGIN 评分与 Qwen 缺陷描述
 
+2026-12-19 新增 [run_sgin_tag_warmup_epoch1.ipynb](run_sgin_tag_warmup_epoch1.ipynb)：在当前属性门控和图网络两项对照完整结束后，自动执行一个独立的SGIN＋Tag视觉预热epoch。完整SGIN专家初始化，SGIN只训练aag，其余SGIN及评分头冻结，训练原Tag证据路由和视觉分类头；沿用002标注、Fold0/seed42、batch1×累积16、67次更新、first_point增强及固定BN。目标为原序数评分损失＋0.02总分MSE＋0.3真实Tag BCE；Tag BCE直接更新图网络。
+
+此阶段不装配Qwen Transformer、A/B桥或LoRA，不做文本生成/CE；保留原Tag查询接口，仅缓存Qwen固定词嵌入行。SGIN与Tag路径采用FP32；新模块随机初始化顺序不同于完整Qwen装配，这是新的预热策略，不是只关掉文本CE的严格消融。只训练一个fresh epoch1，后续接入Qwen需另行授权并显式迁移。Notebook正式单元同步等待并训练，SwanLab在线，前序失败/中断即停止。完整产物、逐图/逐Tag预测与冻结/梯度审计保留，结果自动追加固定总账。
+
 2026-12-19 新增固定实验结果总账：服务器`/app/trained_models/description21/experiment_results/EXPERIMENT_RESULTS.md`。每次正常结束后自动追加；无需再从聊天重新拼表。`experiments.csv`对照每个实验的最后新增轮次，`epoch_metrics.csv`保留每轮全部指标及inherited/new标记，`results.jsonl`是带来源哈希的追加历史。视觉/语义分类F1分开记录，缺失留空；评分best仍按五属性平均QWK＋总分SROCC，最佳指标不代表对应轮次的完整权重一定保留。
 
 采集器只用Python标准库，同时扫描新旧训练根目录。手动刷新：`python experiment_results.py`；持续采集：`python -u experiment_results.py --watch --interval 60`，同目录只允许一个采集进程。新runner在训练结束时也自动刷新；采集错误不改变训练退出状态，详情见`report_status.json`。运行中的旧版不可变源码由独立采集进程覆盖；服务器或容器重启后需恢复采集进程，新的runner结束回调仍然有效。来源冲突保留原归档并显示待核查，不静默改历史数据。

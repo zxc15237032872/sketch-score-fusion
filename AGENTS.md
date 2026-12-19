@@ -1,5 +1,16 @@
 # description21 项目长期约束
 
+## 无Qwen前向的SGIN＋Tag单轮预热（2026-12-19，最新授权）
+
+- 用户明确同意：等当前属性门控、SGIN图网络两项对照都完整结束后，先不接Qwen，训练SGIN＋Tag一个epoch；推送GitHub并在服务器pull，在Jupyter正式单元同步运行，SwanLab在线，结果追加固定总账。本次只授权此视觉阶段1轮，不自动进入后续Qwen阶段。
+- 入口`description21/run_sgin_tag_warmup_epoch1.ipynb`；等待执行器`visual_warmup_queue.py`，训练入口`train_sgin_tag_warmup.py`，模型`visual_warmup.py`。必须独立快照`/workspace/experiment_versions/visual_warmup_v1_20261219/description21`，不得热更新当前4cbac9b队列快照或覆盖其运行中的源码。
+- 等`/app/trained_models/description21/followup_queues/semantic_followups_20261218/queue.json`两项completed、各exit_code0、268图/6700Tag验证、冻结审计、完整last和五行比较表导出后才启动；前置失败/中断或插入其他训练均停止。同名新队列只能创建一次，不自动重跑。
+- 本次从`/workspace/ckpt/_model_tavar_geye37_nossl_Fold020260308_133317_best_expert.pth`完整专家初始化，新Tag模块随机初始化，fresh epoch1/67次更新，不恢复旧联合epoch1或两项对照的epoch2；新AdamW两组并保存完整状态。SGIN只训练aag，其余SGIN含原评分头冻结；Tag证据模块及分类头训练。保留first_point增强、训练Dropout、固定BN，Fold0/seed42、batch1×累积16、原002标注、SGIN lr1e-5/Tag lr8e-5及对应WD2e-5/.01；constant调度warmup0。
+- 完整复用49patch投影、Set Transformer、Tag条件图/patch路由及tag_defect_head。固定Tag查询与原字符串一致，仅从Qwen本地safetensors读取所需词嵌入行，不实例化7B Transformer、不执行Qwen前向、不训练LoRA，没有A/B桥或文本CE。须如实注明仍复用Qwen固定词向量，不能声称完全不使用任何Qwen预训练信息。
+- 真实Tag BCE直接回传SGIN图网络（不能保留旧detach阻断）；总目标为原五属性序数SUM＋0.02总分MSE＋0.3 Tag BCE，每张图评分只算一次，没有重复的0.2未交互评分锚定。原SGIN头始终输出分数，best仍只按五属性平均QWK＋总分SROCC。SGIN/Tag路径FP32；新Tag初始化的随机序列不同于先装配Qwen，属于新训练策略，不冒称严格单因素消融。
+- 运行前单独验证原专家和新Tag初始状态，initial不是已训练epoch，不参与本次best；训练后保留268图评分、6700Tag预测、全部指标、原生SGIN冻结补集哈希、Tag BCE到aag梯度证据和训练时间。完整last/best用`sgin_tag_warmup.pt`，包含完整模型、静态查询、训练器/RNG/加载器状态及迁移说明；没有Qwen/桥/LoRA权重，后续需显式迁移。
+- 新产物仍在`/app/trained_models/description21`；等待状态在`visual_warmup_queues/sgin_tag_epoch1_20261219/queue.json`。采集器须兼容新阶段且保持全部既有总账条目不变；旧6ba9777采集进程升级前先核对自身PID、脚本和哈希，不能误停训练进程。实际是否排队以Notebook正式单元及queue.json为准，仅有本协议和源码不代表已运行。
+
 ## 实验结果持续归档（2026-12-19，用户明确要求）
 
 - 每次实验正常完成后自动追加到固定总账，不能只在聊天中给结果。固定目录为`/app/trained_models/description21/experiment_results/`，阅读入口`EXPERIMENT_RESULTS.md`，实验末轮对照`experiments.csv`，各轮全部指标`epoch_metrics.csv`；不可变历史追加到`results.jsonl`。

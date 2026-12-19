@@ -28,7 +28,7 @@ CONFIG_KEYS = ('fold seed epochs sgin_init sgin_checkpoint ssl_backbone resume_c
                'disable_language_feedback disable_visual_bridge sgin_lr lr '
                'sgin_train_augmentation batch_size gradient_accumulation_steps '
                'scheduler_type warmup_ratio per_defect_csv all_csv img_dir '
-               'max_train_steps max_val_batches eval_checkpoint').split()
+               'max_train_steps max_val_batches eval_checkpoint training_kind').split()
 
 
 def _read(path):
@@ -83,6 +83,8 @@ def _lock(path, blocking=True):
 
 
 def _method(config, name):
+    if config.get('training_kind') == 'sgin_tag_visual_warmup_v1':
+        return 'SGIN图网络＋Tag单轮预热（无Qwen前向）'
     if config.get('attribute_gated_feedback'):
         return '属性选择与门控A桥（视觉/语义双监督）'
     if config.get('sgin_graph_only'):
@@ -145,10 +147,12 @@ def collect_run(manifest):
     best = best_epoch(history)
     selection = _read(cp / 'best_selection.json') if (cp / 'best_selection.json').is_file() else {}
     saved = {}
+    weight_name = ('sgin_tag_warmup.pt' if config.get('training_kind') == 'sgin_tag_visual_warmup_v1'
+                   else 'grounded_two_pass_heads.pt')
     # The saved best may be inherited; a metric row alone does not prove a weight exists.
     for label, epoch in [('last', int(new[-1]['epoch'])), ('best', selection.get('epoch'))]:
         path = cp / label
-        if epoch is not None and (path / 'grounded_two_pass_heads.pt').is_file():
+        if epoch is not None and (path / weight_name).is_file():
             saved[label] = {'epoch': int(epoch), 'path': str(path)}
     evidence = {str(p): hashlib.sha256(p.read_bytes()).hexdigest()
                 for p in (manifest, root / 'result.json', metrics_path,

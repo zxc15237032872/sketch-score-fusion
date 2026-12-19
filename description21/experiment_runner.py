@@ -72,9 +72,12 @@ def _identity(pid: int) -> str | None:
         return None
 
 
-def build_command(project_dir: Path, python: str, options: Mapping) -> list[str]:
+def build_command(project_dir: Path, python: str, options: Mapping, *,
+                  entrypoint: str = 'train_two_pass.py') -> list[str]:
     project_dir = Path(project_dir).resolve()
-    script = project_dir / "train_two_pass.py"
+    if entrypoint not in {'train_two_pass.py', 'train_sgin_tag_warmup.py'}:
+        raise ValueError('Unknown experiment entrypoint')
+    script = project_dir / entrypoint
     if not script.is_file():
         raise FileNotFoundError(f"找不到训练入口：{script}")
     command = [str(python), "-u", str(script)]
@@ -143,7 +146,8 @@ def active_run(runs_root: str | Path) -> dict | None:
 
 def start_training(project_dir: Path, python: str, options: Mapping,
                    runs_root: Path, label: str, env: dict | None = None,
-                   *, require_swanlab: bool = True, in_notebook: bool = True) -> dict:
+                   *, require_swanlab: bool = True, in_notebook: bool = True,
+                   entrypoint: str = 'train_two_pass.py') -> dict:
     """Run synchronously with visible output; detached operation is explicit."""
     if not re.fullmatch(r"[\w.-]+", label):
         raise ValueError("实验名请使用中英文、数字、下划线、点或短横线")
@@ -171,7 +175,7 @@ def start_training(project_dir: Path, python: str, options: Mapping,
         effective["output-dir"] = str(run_dir / "checkpoints")
         if not effective.get("no-swanlab", False):
             effective["swanlab-name"] = run_dir.name
-        command = build_command(project_dir, python, effective)
+        command = build_command(project_dir, python, effective, entrypoint=entrypoint)
         manifest = run_dir / "run.json"
         record = {"label": label, "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
                   "selection_rule": SELECTION_RULE,

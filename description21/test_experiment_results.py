@@ -140,6 +140,18 @@ class ExperimentResultsTests(unittest.TestCase):
         finally:
             process.terminate(); process.wait(timeout=5)
 
+    def test_visual_only_warmup_keeps_distinct_method_and_weight_format(self):
+        run, cp = self.make_run(resumed=False, epochs=1,
+                               training_kind='sgin_tag_visual_warmup_v1', sgin_graph_only=True)
+        self.write(cp / 'epoch_metrics.json', results._read(cp / 'epoch_metrics.json')[:1])
+        self.write(cp / 'best_selection.json', {'epoch': 1})
+        (cp / 'last').mkdir(); (cp / 'last/sgin_tag_warmup.pt').touch()
+        self.update()
+        record = json.loads((self.output / 'results.jsonl').read_text())
+        self.assertIn('无Qwen前向', record['method'])
+        self.assertEqual(record['inherited_through_epoch'], 0)
+        self.assertEqual(record['saved_checkpoints']['last']['epoch'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()
