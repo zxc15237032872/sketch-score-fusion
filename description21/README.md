@@ -1892,3 +1892,8 @@ SGIN全部冻结，保留训练Dropout和first_point增强、固定BN统计。A/
 任一前置或后续任务失败即停止，队列拒绝同名重复启动。每项保存完整指标、权重、逐图评分、全Tag预测及诊断；统一比较表与队列状态放`/app/trained_models/description21/followup_queues/semantic_followups_20261218/`。文件准备完成不等于已经实际排队，应读取queue.json及Notebook执行状态。
 
 2026-12-19已通过专用Notebook正式单元9激活队列。前置语义监督试验已于12月18日23:05:59正常完成且完整导出；属性门控方案于12月19日11:17:04启动，目录`/app/trained_models/description21/followup_attribute_gated_f0_s42_to_e2_20261219_111704_9b466d`，PID36822，[SwanLab在线记录](https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/h660qjn7)。图网络方案仍为pending，将在门控方案完整成功后自动运行。实际训练源码为独立快照提交`4cbac9b`，没有覆盖原运行目录的旧Python源码。
+
+
+### 视觉epoch4 → Qwen联合阶段单轮
+
+运行 `run_visual_epoch4_qwen_epoch1.ipynb`，先只读预检，再执行正式同步单元。完整迁移视觉epoch4的SGIN与Tag模块，冻结SGIN，训练Tag、A/B桥及LoRA；59项视觉Adam状态按名保留，新模块新初始化。新阶段只跑1轮，Fold0/seed42、batch1×累积16、SwanLab在线、全量验证和总账归档。新阶段RNG/加载器及constant调度重新开始，不能称完整连续续训；父断点、原始指标、迁移/冻结审计另存。最终评分仍来自SGIN，best按平均QWK＋总分SROCC。

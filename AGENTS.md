@@ -1,5 +1,16 @@
 # description21 项目长期约束
 
+## 视觉epoch4接入Qwen单轮（2026-12-20，最新明确授权）
+
+- 用户明确要求从本次视觉预热epoch4接入Qwen，只新增1轮；推送GitHub、服务器pull、Jupyter正式单元同步、SwanLab在线、完整指标并追加固定总账。不追加第2个联合epoch，不从旧联合epoch1或视觉epoch10续接。
+- 父断点为`/app/trained_models/description21/sgin_tag_visual_resume_f0_s42_to_e10_20261220_200623_df64ee/checkpoints/grounded_fold0_20261220_200634/epoch4`。该视觉运行已completed/exit0；联合最佳为epoch4，平均QWK0.800576565268、SROCC0.901168805658、联合1.701745370926、Tag F1 0.722107243650；F1最高另为epoch8（0.762105263158）。所有epoch1—10完整权重保留，总账17项，无冲突。
+- 新入口`run_visual_epoch4_qwen_epoch1.ipynb`，执行器`visual_qwen_stage.py`；独立快照`/workspace/experiment_versions/visual_epoch4_qwen_stage1_v1_20261220/description21`，不修改任何历史运行源码。一次性控制`visual_qwen_stages/visual_epoch4_joint1_20261220/control.json`，必须核对真实Notebook、active_run和日志才确认启动。
+- 显式迁移完整SGIN、49patch投影/位置编码、Set Transformer、Tag路由及分类头；完整键名/形状严格核对，原固定查询词向量与新Qwen嵌入逐值一致。`initial_sgin`必须也来自选定视觉epoch4，新A桥输出投影严格零初始化，初始评分函数保持父模型。
+- 本轮冻结全部SGIN（保留训练Dropout、first_point增强、固定BN）；Tag、原A/B桥和Qwen LoRA训练，不新增语义头或门控。分数始终出自原SGIN评分头。保留原联合目标：原评分损失＋0.2未交互评分锚定＋0.001反馈残差惩罚＋文本CE1＋视觉Tag BCE0.3；冻结SGIN时锚定项对训练参数无梯度。这是阶段切换，不宣称严格单变量对照。
+- 原59项视觉AdamW状态按参数名完整迁移（51项Tag活跃、8项图网络冻结但状态保留），新桥及LoRA独立初始化。新联合阶段seed42和加载器重新播种、constant 67步/warmup0；不是视觉RNG/调度连续续训。Fold0、原002、batch1×累积16、67次更新，SGIN lr1e-5/WD2e-5、Tag/桥/LoRA lr8e-5/WD.01。
+- 新阶段epoch1对应视觉4轮之后新增的第1个联合轮；不把视觉1—4计为联合历史。完整268图/6700Tag验证及所有评分/分类指标、best/last模型/LoRA/训练器/RNG/加载器、迁移记录、冻结哈希、反馈诊断全部保存到/app/trained_models/description21；best仍仅用平均QWK＋总分SROCC。原总账历史保持不变，新增记录带实际父视觉断点。
+
+
 ## SGIN＋Tag累计epoch10续训（2026-12-20，最新明确授权）
 
 - 用户已明确选择累计到epoch10、追加9轮，并再次要求每轮计算指标、现在启动。此授权覆盖旧的只跑一个视觉epoch限制；仅接续该视觉预热epoch1，不接Qwen，不重训epoch1、不追加epoch11。

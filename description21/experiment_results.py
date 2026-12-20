@@ -28,7 +28,7 @@ CONFIG_KEYS = ('fold seed epochs sgin_init sgin_checkpoint ssl_backbone resume_c
                'disable_language_feedback disable_visual_bridge sgin_lr lr '
                'sgin_train_augmentation batch_size gradient_accumulation_steps '
                'scheduler_type warmup_ratio per_defect_csv all_csv img_dir '
-               'max_train_steps max_val_batches eval_checkpoint training_kind').split()
+               'max_train_steps max_val_batches eval_checkpoint training_kind visual_warmup_checkpoint').split()
 
 
 def _read(path):
@@ -83,6 +83,8 @@ def _lock(path, blocking=True):
 
 
 def _method(config, name):
+    if config.get('visual_warmup_checkpoint'):
+        return '视觉epoch4迁移Qwen联合阶段（冻结SGIN）'
     if config.get('training_kind') == 'sgin_tag_visual_warmup_v1':
         if config.get('resume_checkpoint'):
             return 'SGIN图网络＋Tag视觉续训（无Qwen前向）'
@@ -165,7 +167,7 @@ def collect_run(manifest):
                    'method': _method(config, root.name), 'created_at': record.get('created_at'),
                    'finished_at': result.get('finished_at'), 'state': 'completed',
                    'scope': 'full_fold0_seed42' if full else 'smoke_or_other_protocol',
-                   'config': config, 'parent_checkpoint': config.get('resume_checkpoint'),
+                   'config': config, 'parent_checkpoint': config.get('resume_checkpoint') or config.get('visual_warmup_checkpoint'),
                    'inherited_through_epoch': completed, 'history': history,
                    'last_new': new[-1], 'best_new': best_epoch(new), 'best_history': best,
                    'saved_checkpoints': saved, 'swanlab_url': swa.get('url'),

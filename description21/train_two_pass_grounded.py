@@ -808,6 +808,12 @@ class QwenPass2TextBatchBuilder:
 def load_live_sgin(args):
     from SGIN.models.sgin_network import SGINet
     model = SGINet(pretrained=False)
+    if getattr(args, 'visual_warmup_checkpoint', None):
+        from visual_to_qwen import load_sgin_parent
+        load_sgin_parent(model, args.visual_warmup_checkpoint)
+        print('[SGIN] Selected visual warmup epoch4, including original score heads: '
+              + args.visual_warmup_checkpoint, flush=True)
+        return model
     if args.sgin_init == "checkpoint":
         if not os.path.isfile(args.sgin_checkpoint):
             raise FileNotFoundError(f"完整 SGIN checkpoint 不存在: {args.sgin_checkpoint}")
@@ -908,7 +914,11 @@ def prepare_model(
         set_num_heads=args.set_num_heads,
         set_num_inds=args.set_num_inds,
         pass2_text_batch_builder=QwenPass2TextBatchBuilder(processor),
-    ).to(device)
+    )
+    if getattr(args, 'visual_warmup_checkpoint', None):
+        from visual_to_qwen import transfer_visual
+        transfer_visual(framework, args.visual_warmup_checkpoint, processor.tokenizer)
+    framework = framework.to(device)
     frozen_visual_parameters = 0
     for name, parameter in framework.vlm_model.named_parameters():
         if "visual" in name:
@@ -1705,6 +1715,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument('--resume-checkpoint', default=None,
                         help='恢复模型、LoRA、优化器与调度器；epochs 是累计目标轮数')
+    parser.add_argument('--visual-warmup-checkpoint', default=None,
+                        help='显式迁移视觉epoch4；新的Qwen联合阶段，仅授权一轮')
     parser.add_argument('--check-resume-only', action='store_true',
                         help='只核对续训配置和数据，不加载 Qwen、不训练')
     parser.add_argument(
@@ -1814,6 +1826,14 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.visual_warmup_checkpoint:
+        if (args.resume_checkpoint or args.eval_checkpoint or args.epochs != 1
+                or args.scoring_model != 'sgin' or not args.freeze_sgin
+                or args.interaction_mode != 'qformer' or args.disable_language_feedback
+                or args.disable_visual_bridge or args.lambda_semantic_tag
+                or args.attribute_gated_feedback or args.sgin_graph_only
+                or args.max_train_steps or args.max_val_batches or args.small):
+            raise ValueError('Visual-to-Qwen stage requires one full joint epoch, frozen SGIN, original A/B bridges')
     if args.attribute_gated_feedback and (args.lambda_semantic_tag <= 0 or args.interaction_mode != 'qformer'
                                          or not args.freeze_sgin or args.disable_language_feedback):
         raise ValueError('属性门控方案需要语义监督、完整A桥和冻结SGIN')
@@ -1977,6 +1997,9 @@ def main() -> None:
         raise ValueError('sgin-weight-decay 不可为负数')
     batches_per_epoch = optimizer_steps_per_epoch(len(train_loader), args.max_train_steps,
                                                  args.gradient_accumulation_steps)
+    if args.visual_warmup_checkpoint:
+        from visual_to_qwen import parent_bundle
+        parent_bundle(args.visual_warmup_checkpoint, args, train_keys, val_keys)
     if args.check_training_protocol_only:
         print('[ProtocolCheck] ' + json.dumps({'training': False, 'seed': args.seed, 'fold': args.fold,
               'train_images': len(train_dataset), 'val_images': len(val_dataset),
@@ -2049,6 +2072,9 @@ def main() -> None:
         lr=args.lr,
         weight_decay=args.weight_decay,
     )
+    if args.visual_warmup_checkpoint:
+        from visual_to_qwen import migrate_optimizer
+        migrate_optimizer(model, optimizer, args.visual_warmup_checkpoint)
     total_steps = max(1, args.epochs * batches_per_epoch)
     warmup_steps = int(total_steps * args.warmup_ratio)
     if resume is not None:
@@ -2094,6 +2120,10 @@ def main() -> None:
         f"grounded_fold{args.fold}_{datetime_module.datetime.now().strftime('%Y%m%d_%H%M%S')}",
     )
     os.makedirs(run_dir, exist_ok=True)
+    if args.visual_warmup_checkpoint:
+        with open(os.path.join(run_dir, 'visual_stage_transfer.json'), 'w', encoding='utf-8') as file:
+            json.dump(model.visual_stage_transfer, file, ensure_ascii=False, indent=2)
+        print('[VisualToQwen] ' + json.dumps(model.visual_stage_transfer, ensure_ascii=False), flush=True)
     with open(os.path.join(run_dir, "run_config.json"), "w", encoding="utf-8") as file:
         json.dump(vars(args), file, ensure_ascii=False, indent=2)
     def sha256_file(path: str) -> str:
@@ -2108,8 +2138,8 @@ def main() -> None:
                    "tag_csv_sha256": sha256_file(args.per_defect_csv),
                     "score_source": getattr(model, "score_source", "qwen_legacy"),
                     "teacher_cache_sha256": sha256_file(args.teacher_cache) if args.scoring_model == "qwen_legacy" else None,
-                    "sgin_initialization": args.sgin_init if args.scoring_model == "sgin" else None,
-                    "sgin_initialization_sha256": sha256_file(args.sgin_checkpoint if args.sgin_init == "checkpoint" else args.ssl_backbone) if args.scoring_model == "sgin" else None,
+                    "sgin_initialization": ('visual_warmup_epoch4' if args.visual_warmup_checkpoint else args.sgin_init) if args.scoring_model == "sgin" else None,
+                    "sgin_initialization_sha256": sha256_file(os.path.join(args.visual_warmup_checkpoint, 'sgin_tag_warmup.pt') if args.visual_warmup_checkpoint else (args.sgin_checkpoint if args.sgin_init == "checkpoint" else args.ssl_backbone)) if args.scoring_model == "sgin" else None,
                    "pass1_cache_sha256": sha256_file(args.pass1_cache),
                    "source_sha256": {name: sha256_file(os.path.join(os.path.dirname(__file__), name))
                                      for name in ("grounded_two_pass_framework.py", "research_modules.py",
@@ -2117,7 +2147,7 @@ def main() -> None:
                                                   "third_party/set_transformer/modules.py",
                                                    "third_party/set_transformer/models.py",
                                                     "sgin_qwen_framework.py", "SGIN/models/sgin_network.py",
-                                                  "query_bridges.py", "feedback_diagnostics.py", "text_scope_revision.py", "semantic_counterfactuals.py", "semantic_defect.py", "followup_variants.py", "third_party/lavis_qformer/Qformer.py",
+                                                  "query_bridges.py", "visual_to_qwen.py", "feedback_diagnostics.py", "text_scope_revision.py", "semantic_counterfactuals.py", "semantic_defect.py", "followup_variants.py", "third_party/lavis_qformer/Qformer.py",
                                                     "third_party/lavis_qformer/UPSTREAM.json")},
                    "train_images": sorted(train_keys), "val_images": sorted(val_keys)},
                   file, ensure_ascii=False, indent=2)
@@ -2172,6 +2202,8 @@ def main() -> None:
                             'trainable_sgin_parameters': sum(p.numel() for p in model.sgin.parameters() if p.requires_grad),
                             'training_dropout': 'disabled' if args.sgin_frozen_eval else 'preserved',
                             'sgin_frozen_eval': args.sgin_frozen_eval, 'batchnorm_running_statistics': 'frozen'}
+            if args.visual_warmup_checkpoint:
+                freeze_audit['parent_checkpoint'] = args.visual_warmup_checkpoint
             if freeze_audit['trainable_sgin_parameters']:
                 raise RuntimeError('冻结实验仍存在可训练SGIN参数')
             with open(os.path.join(run_dir, 'sgin_freeze_audit.json'), 'w') as file:
@@ -2217,8 +2249,8 @@ def main() -> None:
             )
             global_step += completed_steps
             prediction_records = []
-            classification_records = [] if args.lambda_semantic_tag or args.sgin_graph_only else None
-            semantic_diagnostic_cache = [] if args.lambda_semantic_tag or args.sgin_graph_only else None
+            classification_records = [] if args.lambda_semantic_tag or args.sgin_graph_only or args.visual_warmup_checkpoint else None
+            semantic_diagnostic_cache = [] if args.lambda_semantic_tag or args.sgin_graph_only or args.visual_warmup_checkpoint else None
             val_metrics, generations = evaluate_epoch(
                 model=model,
                 dataloader=val_loader,
@@ -2286,6 +2318,12 @@ def main() -> None:
                 encoding="utf-8",
             ) as file:
                 json.dump(metrics_history, file, ensure_ascii=False, indent=2)
+            if args.visual_warmup_checkpoint:
+                pd.DataFrame([
+                    {'stage': 'parent_visual_epoch4', 'cumulative_epochs': 4,
+                     **model.visual_stage_transfer['parent_visual_metrics']},
+                    {'stage': 'new_joint_epoch1', 'cumulative_epochs': 5, **epoch_metrics},
+                ]).to_csv(os.path.join(run_dir, 'visual4_vs_joint1_metrics.csv'), index=False)
             if generations:
                 generation_path = os.path.join(
                     run_dir,
