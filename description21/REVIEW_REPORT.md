@@ -58,6 +58,20 @@
 
 服务器已直接在 Jupyter 页面执行 Notebook 初始化、配置、环境/数据检查和登录，然后在第 5 节完成真实 7B 的 2 个训练 step、1 个验证 batch 与有限生成。2026-12-06 16:08:34 正常结束，Notebook 显示 `completed`，SwanLab 明确确认 `Upload complete: 358 records`。本次使用 0.10 的 `Run.url` 属性，修正提交为 `9764249`。结果目录：`/workspace/runs/description21/smoke_checks/sgin_qwen_qformer_full_f0_s42_smoke_20261206_160737_f0dc8b`。云端实验：[Notebook 两步检查](https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/vstxxh4b)。未保存模型，也未重新启动完整 1 epoch；小规模指标仅用于运行验证。
 
+## 第一点评分基线补充复现核对（2026-12-20，只读）
+
+重新核对原始150轮日志、268图预测、当前预热前后逐图评分与原始SGIN代码，确认历史联合选轮为epoch30、总分SROCC选轮为epoch66。原`best_expert`按总分SROCC保存；当前权重的五项属性QWK分别与epoch66吻合，但checkpoint没有epoch元数据，不能把对应轮次表述成直接读取的事实。用户指定的完整权重保持不变。
+
+| 记录 | 平均QWK | 总分SROCC | 联合指标 | RMSE |
+| --- | ---: | ---: | ---: | ---: |
+| 论文历史联合选轮epoch30 | 0.808442986224 | 0.894827852134 | 1.703270838358 | 3.952766375902 |
+| 当前完整专家初始化实测 | 0.798290458192 | 0.901703923010 | 1.699994381202 | 4.525467392471 |
+| SGIN＋Tag视觉预热epoch1 | 0.796938902106 | 0.901510894082 | 1.698449796188 | 3.763996749852 |
+
+历史预测的五项QWK逐项重算吻合论文记录；原数据加载器和当前Fold0/seed42的268图名单及标签一致。总分标签须先按原代码转float32再比较：CSV十进制表达与张量的最大差约3.052e-6，但float32下逐图相等。4张固定CPU输入的原单体/拆分实现全部logits、总分和预处理张量逐值一致。序数解码均为严格阈值计数，不用连续分四舍五入替换；后者本次诊断平均QWK为0.781332。
+
+报告、完整五属性结果、输入哈希及当前268张验证图的字节指纹保存在服务器`/app/trained_models/description21/experiment_results/baseline_reproduction_20261220/`。复用脚本为[audit_baseline_reproduction.py](audit_baseline_reproduction.py)。旧预测未保存图像字节指纹，checkpoint没有轮次元数据，微小数值残差也不能唯一归因；论文历史值和当前权重实测值今后分列报告。本次不训练，不替换权重，不修改既有总账。
+
 ## 第一点评分基线核查（2026-12-06，只评估）
 
 本次正式运行的 seed=42、fold=0、完整 1,071/268 张训练/验证图片，已与原 SGIN 划分代码及第一点历史五份预测文件逐一核对。图片名单和评分标签匹配，三个位置的 all.csv 哈希均为 `7bb43f79dc2d9cf1c9dd2b3c6f54bba53277db689eb4b716e202fd37a8cc3800`。历史 SROCC=0.8841、RMSE=4.1337 是五折均值，Fold0 为 0.8948278521/3.9527666311。

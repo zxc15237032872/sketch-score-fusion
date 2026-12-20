@@ -1,5 +1,13 @@
 # description21 项目长期约束
 
+## 第一点评分基线复现补充（2026-12-20，只读核对）
+
+- 已重新读取第一点原始150轮日志和268图历史预测，核实联合指标最大为epoch30（限制2—80及全150轮均选30）；总分SROCC最大为epoch66。原SGIN/train_eval.py的best_expert按总分SROCC保存，SGIN/metrics-80qwk-srocc.py按QWK＋SROCC汇总，这是两套基线不一致的主要证据。
+- 论文epoch30：五属性平均QWK0.808442986224、SROCC0.894827852134、联合1.703270838358、RMSE3.952766375902。历史预测重算的五项QWK逐项与epoch30吻合。
+- 当前指定完整权重的预热前实测：平均QWK0.798290458192、SROCC0.901703923010、联合1.699994381202、RMSE4.525467392471。其五项QWK逐项与原日志epoch66一致，SROCC非常接近；checkpoint仅有state_dict无epoch元数据，不能宣称直接读出第66轮，也不再索要其他“6月权重”。保留用户指定专家文件，论文历史结果与权重实测分列。
+- 原Fold0/seed42名单及268图标签核对通过；总分标签按原代码float32转换后逐图相等，原十进制表示最大差约3.052e-6。原生序数阈值解码规则一致；连续分四舍五入是另一算法，不用来凑指标。4张固定CPU图原单体/拆分实现的全部logits及总分逐值相同，预处理也逐值相同；当前268图字节指纹已保存，但旧预测无图像字节哈希，不能证明旧图字节身份。
+- 可复用核对脚本`description21/audit_baseline_reproduction.py`只重算既有预测及可选CPU功能回放，不训练。报告与JSON/CSV在`/app/trained_models/description21/experiment_results/baseline_reproduction_20261220/`。本审计单独归档，不伪造新训练或覆盖不可变总账。
+
 ## 无Qwen前向的SGIN＋Tag单轮预热（2026-12-19，最新授权）
 
 - 用户明确同意：等当前属性门控、SGIN图网络两项对照都完整结束后，先不接Qwen，训练SGIN＋Tag一个epoch；推送GitHub并在服务器pull，在Jupyter正式单元同步运行，SwanLab在线，结果追加固定总账。本次只授权此视觉阶段1轮，不自动进入后续Qwen阶段。
