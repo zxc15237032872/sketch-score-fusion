@@ -84,6 +84,8 @@ def _lock(path, blocking=True):
 
 def _method(config, name):
     if config.get('training_kind') == 'sgin_tag_visual_warmup_v1':
+        if config.get('resume_checkpoint'):
+            return 'SGIN图网络＋Tag视觉续训（无Qwen前向）'
         return 'SGIN图网络＋Tag单轮预热（无Qwen前向）'
     if config.get('attribute_gated_feedback'):
         return '属性选择与门控A桥（视觉/语义双监督）'

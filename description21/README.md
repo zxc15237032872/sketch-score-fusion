@@ -1,5 +1,7 @@
 # description21：SGIN 评分与 Qwen 缺陷描述
 
+2026-12-20 用户授权 [run_sgin_tag_to_epoch10.ipynb](run_sgin_tag_to_epoch10.ipynb)：从已完成的视觉预热epoch1完整last连续训练epoch2—10，追加9轮。恢复59项AdamW状态、两组原参数顺序、constant调度、RNG与加载器状态，保持SGIN仅图网络＋Tag分支训练，不运行Qwen Transformer。每轮完整验证268图/6700Tag，记录五属性QWK、总分SROCC/PLCC/RMSE/MAE及Tag F1/Macro F1/AP，并保存独立完整epochN权重、逐图/Tag预测、冻结审计和逐轮JSON/CSV。last/best为同目录内原子更新链接，既有epoch归档不被覆盖；best仍只按五属性平均QWK＋总分SROCC。Jupyter正式单元同步运行、SwanLab在线，完成后自动追加固定总账；不自动扩展到epoch11。
+
 2026-12-19 新增 [run_sgin_tag_warmup_epoch1.ipynb](run_sgin_tag_warmup_epoch1.ipynb)：在当前属性门控和图网络两项对照完整结束后，自动执行一个独立的SGIN＋Tag视觉预热epoch。完整SGIN专家初始化，SGIN只训练aag，其余SGIN及评分头冻结，训练原Tag证据路由和视觉分类头；沿用002标注、Fold0/seed42、batch1×累积16、67次更新、first_point增强及固定BN。目标为原序数评分损失＋0.02总分MSE＋0.3真实Tag BCE；Tag BCE直接更新图网络。
 
 此阶段不装配Qwen Transformer、A/B桥或LoRA，不做文本生成/CE；保留原Tag查询接口，仅缓存Qwen固定词嵌入行。SGIN与Tag路径采用FP32；新模块随机初始化顺序不同于完整Qwen装配，这是新的预热策略，不是只关掉文本CE的严格消融。只训练一个fresh epoch1，后续接入Qwen需另行授权并显式迁移。Notebook正式单元同步等待并训练，SwanLab在线，前序失败/中断即停止。完整产物、逐图/逐Tag预测与冻结/梯度审计保留，结果自动追加固定总账。

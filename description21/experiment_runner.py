@@ -75,7 +75,7 @@ def _identity(pid: int) -> str | None:
 def build_command(project_dir: Path, python: str, options: Mapping, *,
                   entrypoint: str = 'train_two_pass.py') -> list[str]:
     project_dir = Path(project_dir).resolve()
-    if entrypoint not in {'train_two_pass.py', 'train_sgin_tag_warmup.py'}:
+    if entrypoint not in {'train_two_pass.py', 'train_sgin_tag_warmup.py', 'train_sgin_tag_resume.py'}:
         raise ValueError('Unknown experiment entrypoint')
     script = project_dir / entrypoint
     if not script.is_file():

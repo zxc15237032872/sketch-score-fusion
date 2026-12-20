@@ -1,5 +1,14 @@
 # description21 项目长期约束
 
+## SGIN＋Tag累计epoch10续训（2026-12-20，最新明确授权）
+
+- 用户已明确选择累计到epoch10、追加9轮，并再次要求每轮计算指标、现在启动。此授权覆盖旧的只跑一个视觉epoch限制；仅接续该视觉预热epoch1，不接Qwen，不重训epoch1、不追加epoch11。
+- 入口`run_sgin_tag_to_epoch10.ipynb`，执行器`visual_warmup_continuation.py`、训练`train_sgin_tag_resume.py`及严格恢复助手`visual_warmup_resume.py`。源代码用新的独立快照`/workspace/experiment_versions/visual_warmup_resume_v1_20261220/description21`，保持旧快照和历史权重不变。
+- 父断点为`/app/trained_models/description21/sgin_tag_visual_warmup_graph_only_f0_s42_e1_20261219_173413_1257bf/checkpoints/grounded_fold0_20261219_173423/last`，已只读确认epoch1/step67、59项AdamW状态、原两组51/8项参数、完整RNG和加载器状态；空间216GiB。恢复原constant调度的total_steps67/warmup0，仅延长累计目标，不重置优化器。
+- 保持SGIN只训练aag、Tag分支训练，其余SGIN含原评分头冻结；FP32、原002数据、Fold0/seed42、first_point增强及训练Dropout、固定BN、batch1×累积16、每轮67次更新、原评分损失＋0.3 Tag BCE。固定查询词向量恢复自父断点，不运行Qwen Transformer，无A/B桥和LoRA。
+- Jupyter正式单元同步运行、SwanLab在线。每一轮均完整验证268图/6700Tag，保存所有评分指标及F1/Macro_F1/AP、逐图/Tag预测和冻结审计。保留epoch1继承行，每轮新增独立完整epochN权重和训练状态；last/best为同运行目录内原子更新的链接，旧epoch归档不被覆盖。best只按五属性平均QWK＋总分SROCC。
+- epoch_metrics.json及epochs1_10_metrics.csv逐轮更新，完整完成后自动追加固定总账。正式启动前必须核验父模型重放、参数名及分组、59项优化器状态、数据/静态查询和RNG，实际是否启动以Notebook、active_run.json及日志为准，不能仅凭本协议或代码文件冒称已运行。
+
 ## 第一点评分基线复现补充（2026-12-20，只读核对）
 
 - 已重新读取第一点原始150轮日志和268图历史预测，核实联合指标最大为epoch30（限制2—80及全150轮均选30）；总分SROCC最大为epoch66。原SGIN/train_eval.py的best_expert按总分SROCC保存，SGIN/metrics-80qwk-srocc.py按QWK＋SROCC汇总，这是两套基线不一致的主要证据。
