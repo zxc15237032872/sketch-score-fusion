@@ -2337,7 +2337,8 @@ def main() -> None:
                     *({'stage': f'joint_epoch{int(row["epoch"])}',
                        'cumulative_epochs': 4 + int(row['epoch']), **row} for row in metrics_history),
                 ]).to_csv(os.path.join(run_dir, 'visual4_vs_joint1_metrics.csv'), index=False)
-                pd.DataFrame(metrics_history).to_csv(os.path.join(run_dir, 'joint_epochs1_5_metrics.csv'), index=False)
+                pd.DataFrame(metrics_history).to_csv(
+                    os.path.join(run_dir, f'joint_epochs1_{max(5, args.epochs)}_metrics.csv'), index=False)
             if generations:
                 generation_path = os.path.join(
                     run_dir,

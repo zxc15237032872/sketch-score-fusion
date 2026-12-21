@@ -1,5 +1,15 @@
 # description21 项目长期约束
 
+## 联合阶段累计epoch10续训（2026-12-22，最新明确授权）
+
+- 用户明确要求“继续跑，跑到epoch10”。本次只从刚完成的视觉epoch4来源联合epoch5完整last续训，新增联合epoch6—10五轮；覆盖此前累计5轮上限，不重跑视觉预热和联合epoch1—5，不追加epoch11。
+- 父运行`/app/trained_models/description21/visual_epoch4_qwen_joint_resume_to_e5_f0_s42_20261221_110857_8bab82`，父断点`checkpoints/grounded_fold0_20261221_110917/last`。已确认completed/exit0、队列completed，epoch5为best：平均QWK0.802520686267、SROCC0.900841997391、联合1.703362683659、Tag F1 0.788534157226；总账R019。
+- 新入口`description21/run_visual_qwen_to_epoch10.ipynb`，执行器`joint_to_epoch10.py`；独立快照`/workspace/experiment_versions/visual_qwen_joint_to10_v1_20261222/description21`。推送GitHub、服务器pull后，通过Notebook正式单元同步启动，SwanLab在线；不得修改任何历史快照或权重。
+- 完整恢复父epoch5模型、LoRA、全部816项Adam状态及两组参数顺序、constant调度total_steps67/warmup0、Python/NumPy/Torch CPU/CUDA RNG与加载器状态；期望completed5/next6/target10/global_step335、option_changes空。不重新执行视觉迁移、不重新初始化A/B桥、Tag头或LoRA。
+- 保持SGIN全部冻结、训练Dropout、first_point增强、固定BN，Tag/A/B桥/LoRA训练；原002、Fold0/seed42、batch1×累积16、每轮67次更新、全部学习率/衰减及损失系数不变，分数仍由原SGIN头输出。best只按五属性平均QWK＋总分SROCC。
+- 父epoch1—5完整归档保留在原运行；新运行继承1—5指标、预测及epoch5完整权重，新增6—10每轮独立完整模型/LoRA/训练器和全量268图/6700Tag验证。逐轮更新`joint_epochs1_10_metrics.csv`，结束自动追加固定总账。
+- 一次性控制目录`/app/trained_models/description21/joint_continuation_queues/visual_epoch4_joint_to10_20261222/`。只有读取真实Notebook、active_run及日志后才能声称已启动；仅有本授权和代码不表示训练已经运行。失败/中断或其他任务插入均停止，不自动重跑。
+
 ## 联合阶段累计epoch5条件续训（2026-12-20，最新授权）
 
 - 用户要求当前一轮跑完后自动继续，累计跑完5个epoch。本次将当前Qwen联合阶段epoch1算作第1轮，成功后追加联合epoch2—5四轮；不重跑视觉预热、不追加联合epoch6。覆盖此前只授权一个联合epoch的上限。

@@ -94,7 +94,7 @@ class JointQueueTests(unittest.TestCase):
         self.assertEqual(report['parent_visual_epoch'],4)
         self.assertEqual(report['joint_resume_checkpoint'],str(self.cp/'last'))
 
-    def test_fresh_one_or_joint_resume_to_five_is_bounded(self):
+    def test_fresh_one_or_joint_resume_to_ten_is_bounded(self):
         args=SimpleNamespace(epochs=1,resume_checkpoint=None,eval_checkpoint=None,scoring_model='sgin',
             freeze_sgin=True,interaction_mode='qformer',disable_language_feedback=False,
             disable_visual_bridge=False,lambda_semantic_tag=0,attribute_gated_feedback=False,
@@ -104,6 +104,10 @@ class JointQueueTests(unittest.TestCase):
         with self.assertRaises(ValueError):validate_joint_stage_request(args)
         args.resume_checkpoint='complete_joint_last';validate_joint_stage_request(args)
         args.epochs=6
+        validate_joint_stage_request(args)
+        args.epochs=10
+        validate_joint_stage_request(args)
+        args.epochs=11
         with self.assertRaises(ValueError):validate_joint_stage_request(args)
 
 

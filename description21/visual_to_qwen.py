@@ -11,16 +11,16 @@ from visual_warmup_resume import load_bundle
 
 
 def validate_joint_stage_request(args):
-    """Fresh transfer is one round; authorized full joint continuation is bounded at five."""
+    """Fresh transfer is one round; full joint continuation is bounded at ten."""
     target = int(args.epochs)
     resumed = bool(args.resume_checkpoint)
-    valid_target = (2 <= target <= 5) if resumed else target == 1
+    valid_target = (2 <= target <= 10) if resumed else target == 1
     if (not valid_target or args.eval_checkpoint or args.scoring_model != 'sgin'
             or not args.freeze_sgin or args.interaction_mode != 'qformer'
             or args.disable_language_feedback or args.disable_visual_bridge
             or args.lambda_semantic_tag or args.attribute_gated_feedback or args.sgin_graph_only
             or args.max_train_steps or args.max_val_batches or args.small):
-        raise ValueError('Visual-to-Qwen requires frozen SGIN and original A/B; fresh1 or full joint resume through5')
+        raise ValueError('Visual-to-Qwen requires frozen SGIN and original A/B; fresh1 or full joint resume through10')
 
 
 def inherit_transfer_report(checkpoint):

@@ -1902,3 +1902,6 @@ SGIN全部冻结，保留训练Dropout和first_point增强、固定BN统计。A/
 ### 当前联合epoch1成功后自动续训至epoch5
 
 入口 `run_visual_qwen_to_epoch5_queue.ipynb`：在独立Notebook正式单元中等待当前联合epoch1完整结束，再从完整last追加epoch2—5四轮。模型/LoRA/优化器/constant调度/RNG/加载器连续恢复，不重复视觉迁移。冻结SGIN和现有损失保持不变，SwanLab在线；每轮全量验证、独立epochN完整权重、预测、指标CSV及固定总账。失败或其他训练插入则停止，队列只能创建一次。等待依赖服务器，不依赖本地电脑保持开机。
+# 视觉epoch4来源的联合阶段继续到epoch10
+
+入口为 `run_visual_qwen_to_epoch10.ipynb`。从已完成的联合epoch5完整last恢复，新增epoch6—10五轮；SGIN全部冻结，现有Tag/A/B桥/LoRA、损失、学习率和Fold0/seed42均保持不变。正式Notebook单元同步运行并使用在线SwanLab。每轮完整验证并保留权重、训练状态与预测，指标写入新运行的`joint_epochs1_10_metrics.csv`，结束追加固定总账；父epoch1—5归档保持原位。
