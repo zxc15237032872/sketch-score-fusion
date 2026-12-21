@@ -17,6 +17,20 @@ from training_resume import (capture_training_state, restore_optimizer_scheduler
 
 
 class TrainingResumeTests(unittest.TestCase):
+    def test_per_epoch_archive_and_inherited_tag_predictions_are_preserved(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);source=root/'old/last';source.mkdir(parents=True)
+            (source/'weights.bin').write_bytes(b'joint-epoch1')
+            (source.parent/'val_tag_predictions_epoch1.jsonl').write_text('{}\n')
+            target=root/'new';target.mkdir()
+            row={'epoch':1,'Val_Avg_Attr_QWK':.8,'Val_Image_Total_SROCC':.9}
+            seed_resume_outputs({'checkpoint':source,'best_checkpoint':source,'epoch':1,
+                                 'history':[row],'best_metrics':row},target,archive_each_epoch=True)
+            self.assertEqual((target/'epoch1/weights.bin').read_bytes(),b'joint-epoch1')
+            self.assertEqual((target/'val_tag_predictions_epoch1.jsonl').read_text(),'{}\n')
+            (target/'best/weights.bin').write_bytes(b'new-joint')
+            self.assertEqual((target/'epoch1/weights.bin').read_bytes(),b'joint-epoch1')
+
     def test_mode_and_text_scope_forks_preserve_other_options(self):
         saved = {'seed': 42, 'lr': .001, 'epochs': 1, 'per_defect_csv': '002.csv'}
         mode = {**saved, 'epochs': 2, 'freeze_sgin': True, 'sgin_frozen_eval': True, 'fork_frozen_eval': True}

@@ -10,6 +10,29 @@ from visual_warmup import TRANSFER_PARTS, tag_query, tensor_digest
 from visual_warmup_resume import load_bundle
 
 
+def validate_joint_stage_request(args):
+    """Fresh transfer is one round; authorized full joint continuation is bounded at five."""
+    target = int(args.epochs)
+    resumed = bool(args.resume_checkpoint)
+    valid_target = (2 <= target <= 5) if resumed else target == 1
+    if (not valid_target or args.eval_checkpoint or args.scoring_model != 'sgin'
+            or not args.freeze_sgin or args.interaction_mode != 'qformer'
+            or args.disable_language_feedback or args.disable_visual_bridge
+            or args.lambda_semantic_tag or args.attribute_gated_feedback or args.sgin_graph_only
+            or args.max_train_steps or args.max_val_batches or args.small):
+        raise ValueError('Visual-to-Qwen requires frozen SGIN and original A/B; fresh1 or full joint resume through5')
+
+
+def inherit_transfer_report(checkpoint):
+    path = Path(checkpoint).resolve()
+    record = json.loads((path.parent / 'visual_stage_transfer.json').read_text())
+    if record['parent_visual_epoch'] != 4 or not record['query_embeddings_equal']:
+        raise ValueError('Joint checkpoint is not the authorized visual epoch4 transfer')
+    return {**record, 'stage_entry_migration_inherited': True,
+            'joint_resume_checkpoint': str(path),
+            'resume_policy': 'full joint model/LoRA/Adam/scheduler/RNG/loader; no fresh visual retransfer'}
+
+
 def file_sha(path):
     h = hashlib.sha256()
     with Path(path).open('rb') as stream:

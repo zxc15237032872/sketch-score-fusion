@@ -1,5 +1,16 @@
 # description21 项目长期约束
 
+## 联合阶段累计epoch5条件续训（2026-12-20，最新授权）
+
+- 用户要求当前一轮跑完后自动继续，累计跑完5个epoch。本次将当前Qwen联合阶段epoch1算作第1轮，成功后追加联合epoch2—5四轮；不重跑视觉预热、不追加联合epoch6。覆盖此前只授权一个联合epoch的上限。
+- 当前联合epoch1已通过专用Notebook实际启动，运行目录`/app/trained_models/description21/visual_epoch4_qwen_joint_stage1_f0_s42_20261220_205337_b5bf6b`，checkpoint根`checkpoints/grounded_fold0_20261220_205357`，SwanLab `https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/qwgoknc0`，来源`d277a00`独立快照。已确认迁移443个视觉状态张量、59项视觉Adam状态，SGIN可训练0、固定查询一致、新反馈投影零初始化；这只是启动记录，不代表epoch1已结束。
+- 新入口`run_visual_qwen_to_epoch5_queue.ipynb`，执行器`joint_to_epoch5_queue.py`，独立新快照`/workspace/experiment_versions/visual_qwen_joint_to5_v1_20261220/description21`；不得热更新当前d277a00快照或其训练结束才导入的模块。Notebook正式单元同步等待和续训，服务器持有等待逻辑，不依赖本地电脑保持开机。
+- 条件触发：当前result completed/exit0、原Notebook控制记录completed、268图/6700Tag完整验证和预测文件、冻结审计、完整last（含LoRA/训练器）、比较CSV和在线SwanLab证据齐全后启动。失败、中断、插入其他训练、前置文件不完整均停止，不自动重跑。一次性队列目录`/app/trained_models/description21/joint_continuation_queues/visual_epoch4_joint_to5_20261220/queue.json`，实际是否激活以Notebook和该状态文件为准。
+- 仅从当前联合epoch1的完整last连续恢复模型/LoRA/全部Adam状态/constant调度/RNG/加载器；不再执行视觉epoch4的Tag迁移和59状态注入，不重新初始化交互模块。期望completed1/next2/target5/global_step67、option_changes空、RNG完整。模型保留视觉epoch4来源标记，迁移审计继承而非冒称重新迁移。
+- 保持当前冻结SGIN、训练Dropout、first_point增强和固定BN，Tag/A/B桥/LoRA训练，原002、Fold0/seed42、batch1×累积16、每轮67更新和全部损失/学习率。仍由SGIN原头最终评分，best仅按五属性平均QWK＋总分SROCC；不在此队列同时改架构、门控、文本系数或训练范围。
+- 每轮完整验证并保存评分、Tag指标和预测；`--archive-each-epoch`额外独立保存联合epoch1继承档及新epoch2—5完整权重/LoRA/训练器，保留best/last。`joint_epochs1_5_metrics.csv`和逐轮JSON同步更新；结束自动追加固定总账，继承epoch1不能冒充本次新训练。此节为授权协议，未读取真实状态前不能声称队列已运行或训练已完成。
+
+
 ## 视觉epoch4接入Qwen单轮（2026-12-20，最新明确授权）
 
 - 用户明确要求从本次视觉预热epoch4接入Qwen，只新增1轮；推送GitHub、服务器pull、Jupyter正式单元同步、SwanLab在线、完整指标并追加固定总账。不追加第2个联合epoch，不从旧联合epoch1或视觉epoch10续接。

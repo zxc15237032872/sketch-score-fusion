@@ -1897,3 +1897,8 @@ SGIN全部冻结，保留训练Dropout和first_point增强、固定BN统计。A/
 ### 视觉epoch4 → Qwen联合阶段单轮
 
 运行 `run_visual_epoch4_qwen_epoch1.ipynb`，先只读预检，再执行正式同步单元。完整迁移视觉epoch4的SGIN与Tag模块，冻结SGIN，训练Tag、A/B桥及LoRA；59项视觉Adam状态按名保留，新模块新初始化。新阶段只跑1轮，Fold0/seed42、batch1×累积16、SwanLab在线、全量验证和总账归档。新阶段RNG/加载器及constant调度重新开始，不能称完整连续续训；父断点、原始指标、迁移/冻结审计另存。最终评分仍来自SGIN，best按平均QWK＋总分SROCC。
+
+
+### 当前联合epoch1成功后自动续训至epoch5
+
+入口 `run_visual_qwen_to_epoch5_queue.ipynb`：在独立Notebook正式单元中等待当前联合epoch1完整结束，再从完整last追加epoch2—5四轮。模型/LoRA/优化器/constant调度/RNG/加载器连续恢复，不重复视觉迁移。冻结SGIN和现有损失保持不变，SwanLab在线；每轮全量验证、独立epochN完整权重、预测、指标CSV及固定总账。失败或其他训练插入则停止，队列只能创建一次。等待依赖服务器，不依赖本地电脑保持开机。

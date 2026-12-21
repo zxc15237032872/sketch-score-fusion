@@ -915,7 +915,7 @@ def prepare_model(
         set_num_inds=args.set_num_inds,
         pass2_text_batch_builder=QwenPass2TextBatchBuilder(processor),
     )
-    if getattr(args, 'visual_warmup_checkpoint', None):
+    if getattr(args, 'visual_warmup_checkpoint', None) and not getattr(args, 'resume_checkpoint', None):
         from visual_to_qwen import transfer_visual
         transfer_visual(framework, args.visual_warmup_checkpoint, processor.tokenizer)
     framework = framework.to(device)
@@ -1717,6 +1717,8 @@ def parse_args() -> argparse.Namespace:
                         help='恢复模型、LoRA、优化器与调度器；epochs 是累计目标轮数')
     parser.add_argument('--visual-warmup-checkpoint', default=None,
                         help='显式迁移视觉epoch4；新的Qwen联合阶段，仅授权一轮')
+    parser.add_argument('--archive-each-epoch', action='store_true',
+                        help='每轮保留完整模型/LoRA/训练器，额外保存epochN目录')
     parser.add_argument('--check-resume-only', action='store_true',
                         help='只核对续训配置和数据，不加载 Qwen、不训练')
     parser.add_argument(
@@ -1827,13 +1829,8 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     if args.visual_warmup_checkpoint:
-        if (args.resume_checkpoint or args.eval_checkpoint or args.epochs != 1
-                or args.scoring_model != 'sgin' or not args.freeze_sgin
-                or args.interaction_mode != 'qformer' or args.disable_language_feedback
-                or args.disable_visual_bridge or args.lambda_semantic_tag
-                or args.attribute_gated_feedback or args.sgin_graph_only
-                or args.max_train_steps or args.max_val_batches or args.small):
-            raise ValueError('Visual-to-Qwen stage requires one full joint epoch, frozen SGIN, original A/B bridges')
+        from visual_to_qwen import validate_joint_stage_request
+        validate_joint_stage_request(args)
     if args.attribute_gated_feedback and (args.lambda_semantic_tag <= 0 or args.interaction_mode != 'qformer'
                                          or not args.freeze_sgin or args.disable_language_feedback):
         raise ValueError('属性门控方案需要语义监督、完整A桥和冻结SGIN')
@@ -2014,13 +2011,22 @@ def main() -> None:
               'selection_rule': SELECTION_RULE}, ensure_ascii=False))
         return
     resume = prepare_resume(args.resume_checkpoint, args, train_keys, val_keys, batches_per_epoch) if args.resume_checkpoint else None
+    if args.visual_warmup_checkpoint and resume is not None:
+        if (not resume['trainer'].get('rng_state')
+                or resume['trainer'].get('data_generator_state') is None
+                or not resume['trainer'].get('optimizer_parameter_names')):
+            raise ValueError('Visual-origin joint continuation requires full RNG/loader/named optimizer state')
     if args.check_resume_only:
         print('[ResumeCheck] ' + json.dumps({'checkpoint': str(resume['checkpoint']),
               'completed_epoch': resume['epoch'], 'next_epoch': resume['epoch'] + 1,
               'target_epoch': args.epochs, 'global_step': resume['global_step'],
               'option_changes': resume['option_changes'],
               'previous_best_score': selection_score(resume['best_metrics']),
-              'legacy_rng_missing': 'rng_state' not in resume['trainer']}))
+              'legacy_rng_missing': 'rng_state' not in resume['trainer'],
+              'data_loader_state_saved': resume['trainer'].get('data_generator_state') is not None,
+              'optimizer_states': len(resume['trainer']['optimizer']['state']),
+              'scheduler_total_steps': resume['scheduler_total_steps'],
+              'scheduler_warmup_steps': resume['scheduler_warmup_steps']}))
         return
     model, processor = prepare_model(args, device)
     if args.lambda_semantic_tag:
@@ -2028,6 +2034,9 @@ def main() -> None:
     if resume is not None:
         load_checkpoint_for_evaluation(model, str(resume['checkpoint']), args,
                                        allow_semantic_fork=args.fork_semantic_defect or args.fork_attribute_feedback)
+        if args.visual_warmup_checkpoint:
+            from visual_to_qwen import inherit_transfer_report
+            model.visual_stage_transfer = inherit_transfer_report(resume['checkpoint'])
     if args.eval_checkpoint:
         load_checkpoint_for_evaluation(model, args.eval_checkpoint, args)
         evaluation_dir = os.path.join(
@@ -2072,7 +2081,7 @@ def main() -> None:
         lr=args.lr,
         weight_decay=args.weight_decay,
     )
-    if args.visual_warmup_checkpoint:
+    if args.visual_warmup_checkpoint and resume is None:
         from visual_to_qwen import migrate_optimizer
         migrate_optimizer(model, optimizer, args.visual_warmup_checkpoint)
     total_steps = max(1, args.epochs * batches_per_epoch)
@@ -2095,6 +2104,8 @@ def main() -> None:
         )
     if resume is not None:
         restore_optimizer_scheduler(resume, optimizer, scheduler, model)
+        if args.visual_warmup_checkpoint:
+            model.visual_stage_transfer['restored_joint_optimizer_states'] = len(optimizer.state)
     print(
         f"[Schedule] type={args.scheduler_type}, optimizer_steps={total_steps}, "
         f"warmup_steps={warmup_steps}, trainable_params="
@@ -2172,7 +2183,8 @@ def main() -> None:
     start_epoch = 1
     try:
         if resume is not None:
-            seed_resume_outputs(resume, run_dir, save_models=not args.no_save)
+            seed_resume_outputs(resume, run_dir, save_models=not args.no_save,
+                                archive_each_epoch=args.archive_each_epoch)
             metrics_history = resume['history']
             best_score = selection_score(resume['best_metrics'])
             best_epoch_number = int(resume['best_metrics']['epoch'])
@@ -2203,7 +2215,7 @@ def main() -> None:
                             'training_dropout': 'disabled' if args.sgin_frozen_eval else 'preserved',
                             'sgin_frozen_eval': args.sgin_frozen_eval, 'batchnorm_running_statistics': 'frozen'}
             if args.visual_warmup_checkpoint:
-                freeze_audit['parent_checkpoint'] = args.visual_warmup_checkpoint
+                freeze_audit['parent_checkpoint'] = args.resume_checkpoint or args.visual_warmup_checkpoint
             if freeze_audit['trainable_sgin_parameters']:
                 raise RuntimeError('冻结实验仍存在可训练SGIN参数')
             with open(os.path.join(run_dir, 'sgin_freeze_audit.json'), 'w') as file:
@@ -2322,8 +2334,10 @@ def main() -> None:
                 pd.DataFrame([
                     {'stage': 'parent_visual_epoch4', 'cumulative_epochs': 4,
                      **model.visual_stage_transfer['parent_visual_metrics']},
-                    {'stage': 'new_joint_epoch1', 'cumulative_epochs': 5, **epoch_metrics},
+                    *({'stage': f'joint_epoch{int(row["epoch"])}',
+                       'cumulative_epochs': 4 + int(row['epoch']), **row} for row in metrics_history),
                 ]).to_csv(os.path.join(run_dir, 'visual4_vs_joint1_metrics.csv'), index=False)
+                pd.DataFrame(metrics_history).to_csv(os.path.join(run_dir, 'joint_epochs1_5_metrics.csv'), index=False)
             if generations:
                 generation_path = os.path.join(
                     run_dir,
@@ -2338,6 +2352,9 @@ def main() -> None:
                                 optimizer, scheduler, epoch, val_metrics, args, global_step=global_step,
                                 data_generator=generator, schedule_total_steps=total_steps,
                                 schedule_warmup_steps=warmup_steps)
+                if args.archive_each_epoch:
+                    import shutil
+                    shutil.copytree(os.path.join(run_dir, 'last'), os.path.join(run_dir, f'epoch{epoch}'))
             if current_score is not None and current_score > best_score:
                 best_score = current_score
                 best_epoch_number = epoch

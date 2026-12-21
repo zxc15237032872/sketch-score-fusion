@@ -19,6 +19,7 @@ _MUTABLE_OPTIONS = {
     'feedback_counterfactuals', 'fork_freeze_sgin_backbone',
     'fork_semantic_defect',
     'fork_attribute_feedback', 'fork_sgin_graph_only',
+    'archive_each_epoch',
 }
 
 
@@ -239,12 +240,14 @@ def restore_training_randomness(bundle, loader, seed, max_train_steps):
             'note': '旧文件未保存 RNG；已重设随机源并恢复数据轮序，不能逐步复现未中断的 dropout 轨迹。'}
 
 
-def seed_resume_outputs(bundle, run_dir, save_models=True):
+def seed_resume_outputs(bundle, run_dir, save_models=True, *, archive_each_epoch=False):
     """Copy the previous best independently, so later saves cannot alter it."""
     root = Path(run_dir)
     if save_models:
         shutil.copytree(bundle['best_checkpoint'], root / 'best')
-    for pattern in ('val_scores_epoch*.jsonl', 'val_generations_epoch*.jsonl'):
+        if archive_each_epoch:
+            shutil.copytree(bundle['checkpoint'], root / f'epoch{bundle["epoch"]}')
+    for pattern in ('val_scores_epoch*.jsonl', 'val_generations_epoch*.jsonl', 'val_tag_predictions_epoch*.jsonl'):
         for source in bundle['checkpoint'].parent.glob(pattern):
             suffix = source.stem.rsplit('epoch', 1)[-1]
             if suffix.isdigit() and int(suffix) <= bundle['epoch']:
