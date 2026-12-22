@@ -27,7 +27,8 @@ def validate_resume_options(saved, current):
     """Changing model/data/loss/optimizer settings is a new experiment."""
     defaults = {'lambda_text': 1.0, 'freeze_sgin': False, 'sgin_frozen_eval': False,
                 'freeze_sgin_backbone': False, 'lambda_semantic_tag': 0.0,
-                'attribute_gated_feedback': False, 'sgin_graph_only': False}
+                'attribute_gated_feedback': False, 'sgin_graph_only': False,
+                'visual_ablation': None}
     saved = {**defaults, **LEGACY_PROTOCOL_DEFAULTS, **saved}
     current = {**defaults, **LEGACY_PROTOCOL_DEFAULTS, **current}
     for options in (saved, current):

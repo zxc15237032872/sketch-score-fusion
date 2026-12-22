@@ -9,18 +9,23 @@ import torch
 from visual_warmup import TRANSFER_PARTS, tag_query, tensor_digest
 from visual_warmup_resume import load_bundle
 
+VISUAL_ABLATIONS = {'no_A': (True, False), 'no_B': (False, True), 'no_AB': (True, True)}
+
 
 def validate_joint_stage_request(args):
     """Fresh transfer is one round; full joint continuation is bounded at ten."""
     target = int(args.epochs)
     resumed = bool(args.resume_checkpoint)
     valid_target = (2 <= target <= 10) if resumed else target == 1
+    variant = getattr(args, 'visual_ablation', None)
+    expected = VISUAL_ABLATIONS.get(variant) if variant else (False, False)
+    if expected is None or expected != (bool(args.disable_language_feedback), bool(args.disable_visual_bridge)):
+        raise ValueError('Visual ablation name must exactly match the explicitly disabled A/B paths')
     if (not valid_target or args.eval_checkpoint or args.scoring_model != 'sgin'
             or not args.freeze_sgin or args.interaction_mode != 'qformer'
-            or args.disable_language_feedback or args.disable_visual_bridge
             or args.lambda_semantic_tag or args.attribute_gated_feedback or args.sgin_graph_only
             or args.max_train_steps or args.max_val_batches or args.small):
-        raise ValueError('Visual-to-Qwen requires frozen SGIN and original A/B; fresh1 or full joint resume through10')
+        raise ValueError('Visual-to-Qwen requires frozen SGIN, explicit bridge protocol; fresh1 or full joint resume through10')
 
 
 def inherit_transfer_report(checkpoint):
@@ -111,6 +116,12 @@ def transfer_visual(model, path, tokenizer):
         'scheduler_policy': 'new constant 67-step joint stage; warmup0',
         'parent_visual_metrics': bundle['model']['metrics'],
         'sgin_frozen': True, 'selection_rule': 'Val_Avg_Attr_QWK + Val_Image_Total_SROCC'}
+    if getattr(model, 'visual_ablation', None):
+        model.visual_stage_transfer.update(visual_ablation=model.visual_ablation,
+            language_feedback_enabled=model.language_feedback,
+            visual_bridge_enabled=model.soft_prompt_adapter.enabled,
+            disabled_modules='retained at construction for identical common initialization; not executed',
+            disabled_B_tokens='zero placeholder tokens; sequence length unchanged')
     return model.visual_stage_transfer
 
 

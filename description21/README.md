@@ -1905,3 +1905,12 @@ SGIN全部冻结，保留训练Dropout和first_point增强、固定BN统计。A/
 # 视觉epoch4来源的联合阶段继续到epoch10
 
 入口为 `run_visual_qwen_to_epoch10.ipynb`。从已完成的联合epoch5完整last恢复，新增epoch6—10五轮；SGIN全部冻结，现有Tag/A/B桥/LoRA、损失、学习率和Fold0/seed42均保持不变。正式Notebook单元同步运行并使用在线SwanLab。每轮完整验证并保留权重、训练状态与预测，指标写入新运行的`joint_epochs1_10_metrics.csv`，结束追加固定总账；父epoch1—5归档保持原位。
+## 视觉epoch4来源的模块消融队列
+
+入口为 `run_visual4_ablation_queue.ipynb`，详细方案见 `ABLATION_PROTOCOL_visual4.md`。
+依次运行去A、去B、去A/B，每组从相同视觉epoch4独立训练联合epoch1—10。
+完整模型复用已完成R020历史；每组先joint1，再连续恢复自己的last训练joint2—10，保持原constant67步/warmup0调度。
+每轮全量验证并保留完整权重，SwanLab在线，正常结束自动追加固定总账。
+队列在服务器Notebook内同步执行，上组完整成功后自动启动下一组；失败、中断或其他训练插入即停止，不自动重跑。
+队列和比较表在 `/app/trained_models/description21/ablation_suites/visual4_bridges_to10_20261222/`。
+主表按平均QWK＋总分SROCC选择同一个最佳epoch；固定epoch10另列辅助表，禁止跨轮拼接评分和F1。

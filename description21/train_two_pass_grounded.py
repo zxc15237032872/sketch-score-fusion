@@ -917,6 +917,7 @@ def prepare_model(
     )
     if getattr(args, 'visual_warmup_checkpoint', None) and not getattr(args, 'resume_checkpoint', None):
         from visual_to_qwen import transfer_visual
+        framework.visual_ablation = getattr(args, 'visual_ablation', None)
         transfer_visual(framework, args.visual_warmup_checkpoint, processor.tokenizer)
     framework = framework.to(device)
     frozen_visual_parameters = 0
@@ -1502,7 +1503,7 @@ def load_checkpoint_for_evaluation(model, checkpoint_dir: str, args, *, allow_se
     if getattr(model, "score_source", None):
         shape_options += ("scoring_model", "disable_language_feedback", "sgin_feedback_strength",
                           "interaction_mode", "qformer_hidden_dim", "qformer_layers", "qformer_heads",
-                          "qformer_cross_attention_freq", "qformer_dropout", "disable_visual_bridge")
+                          "qformer_cross_attention_freq", "qformer_dropout", "disable_visual_bridge", "visual_ablation")
     for key in shape_options:
         if saved.get("args", {}).get(key) != getattr(args, key):
             raise ValueError(f"Evaluation option --{key.replace('_', '-')} differs from checkpoint")
@@ -1717,6 +1718,8 @@ def parse_args() -> argparse.Namespace:
                         help='恢复模型、LoRA、优化器与调度器；epochs 是累计目标轮数')
     parser.add_argument('--visual-warmup-checkpoint', default=None,
                         help='显式迁移视觉epoch4；新的Qwen联合阶段，仅授权一轮')
+    parser.add_argument('--visual-ablation', choices=('no_A', 'no_B', 'no_AB'), default=None,
+                        help='独立视觉epoch4消融协议；必须与禁用的A/B路径严格对应')
     parser.add_argument('--archive-each-epoch', action='store_true',
                         help='每轮保留完整模型/LoRA/训练器，额外保存epochN目录')
     parser.add_argument('--check-resume-only', action='store_true',
@@ -1828,6 +1831,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.visual_ablation and not args.visual_warmup_checkpoint:
+        raise ValueError('visual-ablation requires the common visual epoch4 checkpoint')
     if args.visual_warmup_checkpoint:
         from visual_to_qwen import validate_joint_stage_request
         validate_joint_stage_request(args)
@@ -2158,7 +2163,7 @@ def main() -> None:
                                                   "third_party/set_transformer/modules.py",
                                                    "third_party/set_transformer/models.py",
                                                     "sgin_qwen_framework.py", "SGIN/models/sgin_network.py",
-                                                  "query_bridges.py", "visual_to_qwen.py", "feedback_diagnostics.py", "text_scope_revision.py", "semantic_counterfactuals.py", "semantic_defect.py", "followup_variants.py", "third_party/lavis_qformer/Qformer.py",
+                                                  "query_bridges.py", "visual_to_qwen.py", "visual_ablation_audit.py", "feedback_diagnostics.py", "text_scope_revision.py", "semantic_counterfactuals.py", "semantic_defect.py", "followup_variants.py", "third_party/lavis_qformer/Qformer.py",
                                                     "third_party/lavis_qformer/UPSTREAM.json")},
                    "train_images": sorted(train_keys), "val_images": sorted(val_keys)},
                   file, ensure_ascii=False, indent=2)
@@ -2221,6 +2226,13 @@ def main() -> None:
             with open(os.path.join(run_dir, 'sgin_freeze_audit.json'), 'w') as file:
                 json.dump(freeze_audit, file, indent=2)
             print('[SGINFreeze] ' + json.dumps(freeze_audit), flush=True)
+        ablation_audit = None
+        if args.visual_ablation:
+            from visual_ablation_audit import begin_audit
+            ablation_audit = begin_audit(model, args.visual_ablation)
+            with open(os.path.join(run_dir, 'visual_ablation_audit.json'), 'w') as file:
+                json.dump(ablation_audit, file, indent=2)
+            print('[VisualAblation] ' + json.dumps(ablation_audit), flush=True)
         backbone_freeze_audit = None
         if args.freeze_sgin_backbone:
             backbone_freeze_audit = begin_backbone_freeze_audit(model, args.resume_checkpoint)
@@ -2307,6 +2319,11 @@ def main() -> None:
                 with open(os.path.join(run_dir, f'val_tag_predictions_epoch{epoch}.jsonl'), 'w', encoding='utf-8') as file:
                     for record in classification_records:
                         file.write(json.dumps(record, ensure_ascii=False) + '\n')
+            if ablation_audit is not None:
+                from visual_ablation_audit import update_audit
+                update_audit(model, ablation_audit, epoch)
+                with open(os.path.join(run_dir, 'visual_ablation_audit.json'), 'w') as file:
+                    json.dump(ablation_audit, file, indent=2)
             epoch_metrics = {
                 "epoch": float(epoch),
                 **train_losses,

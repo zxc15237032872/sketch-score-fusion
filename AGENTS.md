@@ -1,5 +1,23 @@
 # description21 项目长期约束
 
+## 视觉epoch4三组模块消融串行启动（2026-12-22，最新明确授权）
+
+- 用户明确要求“开始跑吧，一旦一个跑完就下个无缝连接”。授权顺序为去A桥、去B桥、去A/B桥三组，每组从相同视觉epoch4独立开始联合epoch1—10，共30个新增联合epoch；完整Full主线复用R020，不重训视觉预热或完整模型，不追加epoch11，不启动其余旧消融变体。
+- 专用入口`description21/run_visual4_ablation_queue.ipynb`，执行器`visual_ablation_queue.py`；隔离快照`/workspace/experiment_versions/visual4_ablation_v1_20261222/description21`，一次性控制`/app/trained_models/description21/ablation_suites/visual4_bridges_to10_20261222/queue.json`。GitHub推送、服务器pull后，经Notebook正式单元同步激活；必须读取真实Notebook、active_run和日志才确认启动。
+- 每组均显式迁移相同视觉epoch4及59项视觉Adam状态、新建共同seed42桥和LoRA。为严格沿用主线constant67/warmup0日程，每组先joint1，再完整恢复自己joint1的模型/LoRA/Adam/调度/RNG/加载器继续joint2—10；不能将上一组last传给下一组。SGIN全冻结、训练Dropout、固定BN、原002和Fold0/seed42、batch1×累积16、每轮67次更新及原损失/学习率不变。
+- 新参数`--visual-ablation no_A|no_B|no_AB`必须与禁用开关逐项一致，仅显式授权三种变体；普通视觉迁移仍禁止无声明关闭桥。保留各模块构造以保持共同初始张量不受开关影响；去B为零值软前缀占位，长度不变，仍保留图像摘要和视觉Tag支路。不能称为完全无视觉Qwen或纯SGIN。
+- 每组结束核对正常exit0、全部10轮268图/6700Tag指标/预测、逐轮完整权重、SGIN冻结和被禁用桥执行/哈希审计、SwanLab finished及完整last/best后，服务器队列自动启动下一组。任一失败/中断、其他训练插入、资源不足或审计不完整则停止剩余队列，不自动重跑。
+- 主表`score_best_comparison.csv`在1—10中按平均QWK＋总分SROCC选轮，其他指标来自同一轮；并列取较早轮。`fixed_epoch10_comparison.csv`补充相同轮数的缺陷F1，`all_epoch_metrics.csv`保留全历史。每轮保存全部产物到/app/trained_models/description21，正常结束自动追加固定总账，旧总账不可改写。
+- 此段记录本次授权和实现协议；未读取实际运行证据之前不得声称队列已开始或某组已完成。
+
+## 消融比较口径确认（2026-12-22）
+
+- 用户明确要求后续比较从epoch1—10中选择指标最好的轮次。唯一主指标仍为五属性平均QWK＋总分SROCC；主表中QWK、SROCC、PLCC、RMSE、MAE及Tag指标必须来自同一个选中epoch，不把epoch5的评分和epoch10的F1拼成一个模型结果。并列时保留较早轮次；固定epoch10可另列辅助表。
+- 当前视觉epoch4来源联合阶段已完成至epoch10：运行`/app/trained_models/description21/visual_epoch4_qwen_joint_resume_to_e10_f0_s42_20261222_004424_5eb14a`，checkpoint根`checkpoints/grounded_fold0_20261222_004446`，completed/exit0，2026-12-22 14:45:50北京时间结束。控制记录completed，SwanLab finished，总账R020，归档报告errors为空；新增epoch6—10每轮268图/6700Tag预测及独立完整模型/LoRA/训练器均核实，SGIN冻结哈希均未改变。
+- 此主线联合最佳仍为epoch5：QWK0.802520686267、SROCC0.900841997391、联合1.703362683659、Tag F1 0.788534157226。epoch10：QWK0.796474178532、SROCC0.900462800013、联合1.696936978546、Tag F1 0.805622341409。不能按F1将epoch10改称评分联合最佳。
+- 现有`run_ablation_experiments.ipynb`/`ablation_experiments.py`使用旧专家起训及第1轮训练SGIN的方案，与当前共享视觉epoch4、联合阶段始终冻结SGIN不同。当前`visual_to_qwen.py`也明确禁止去A/B，因此不能直接套用旧Notebook或只切参数就声称已适配当前方案。
+- 第一批建议模块对照为去A、去B、去A/B，均从相同视觉epoch4断点独立开始联合epoch1—10，不从已联合训练的epoch5或epoch10删模块后续训。完整模型可复用R020完整1—10历史。所有共同优化、冻结、数据、验证和归档条件保持一致；预热四轮与联合十轮分别记数。细则见`description21/ABLATION_PROTOCOL_visual4.md`。本次确认比较规则及讨论实验设计，不等同已实际启动新训练。
+
 ## 联合阶段累计epoch10续训（2026-12-22，最新明确授权）
 
 - 用户明确要求“继续跑，跑到epoch10”。本次只从刚完成的视觉epoch4来源联合epoch5完整last续训，新增联合epoch6—10五轮；覆盖此前累计5轮上限，不重跑视觉预热和联合epoch1—5，不追加epoch11。
