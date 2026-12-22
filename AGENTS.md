@@ -9,6 +9,9 @@
 - 每组结束核对正常exit0、全部10轮268图/6700Tag指标/预测、逐轮完整权重、SGIN冻结和被禁用桥执行/哈希审计、SwanLab finished及完整last/best后，服务器队列自动启动下一组。任一失败/中断、其他训练插入、资源不足或审计不完整则停止剩余队列，不自动重跑。
 - 主表`score_best_comparison.csv`在1—10中按平均QWK＋总分SROCC选轮，其他指标来自同一轮；并列取较早轮。`fixed_epoch10_comparison.csv`补充相同轮数的缺陷F1，`all_epoch_metrics.csv`保留全历史。每轮保存全部产物到/app/trained_models/description21，正常结束自动追加固定总账，旧总账不可改写。
 - 此段记录本次授权和实现协议；未读取实际运行证据之前不得声称队列已开始或某组已完成。
+- 已推送提交`bd78469ba33ab87c9081d152b6f4c228645bc0e0`，服务器实际通过GitHub pull建立上述独立快照；74项服务器CPU测试通过，完整参照R020和父视觉重放核对通过，部署时可用约214GiB。仅升级结果采集进程至新快照PID52226，旧总账逐字节保持不变。
+- 已通过专用Notebook正式单元5实际激活，工作区`auto-w`；配置单元execution1、计划单元execution2、正式运行单元busy。首组去A于2026-12-22 23:40:30北京时间启动，运行`/app/trained_models/description21/visual4_ablation_no_A_f0_s42_joint1_20261222_234030_5ca591`，PID52835，execution_mode=notebook；SwanLab在线`https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/39tjk5x9`。日志已进入epoch1并处理训练图片，无新增epoch验证结果；no_B和no_AB仍pending，不得误称三组已完成。
+- 实际日志确认迁移443个视觉张量、59项视觉Adam状态、查询词向量一致、A投影零初始化；SGIN可训练0、完整起始哈希`664c893985b444713dd1e6d85f2be72ae08955783364ea9fe5a5e4605698c186`，A关闭/B开启。队列阶段的run_dir在同步子进程返回前可能为空，读取active_run定位实际PID和日志。
 
 ## 消融比较口径确认（2026-12-22）
 
