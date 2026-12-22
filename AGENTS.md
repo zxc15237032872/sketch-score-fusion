@@ -1,5 +1,12 @@
 # description21 项目长期约束
 
+## 已完成权重存储清理（2026-12-22，用户明确授权）
+
+- 用户要求清理没用的权重。本次仅对已completed/exit0历史运行中SHA-256完全相同的独立副本进行原子硬链接去重；全部权重路径、best/last、逐轮归档、指标和不可变总账内容均保留，没有删除独有模型。当前整个消融运行及本批所有visual4_ablation目录不参与清理；原始专家、SketchSiam/Qwen预训练文件和数据集不在范围内。
+- 共处理64份重复物理副本，跨两个不同文件系统合计释放26.9623GiB：`/app/trained_models/description21`34份、12.7578GiB，可用空间214.1662→226.9237GiB；`/workspace/runs/description21`30份、14.2045GiB，该盘剩余2638.2943GiB。不能把两盘合计释放量与仅/app一盘空闲增量相混。
+- 审计目录`/app/trained_models/description21/storage_cleanup/20261222/`含inventory_before.json、deduplication_plan.json、deduplication_actions.jsonl、cleanup_report.json；全部被替换文件均完整校验SHA-256和链接身份，原权重访问路径仍有效。总账哈希保持不变，采集报告errors为空；没有停止任何训练/Notebook进程。
+- 去重后的已完成权重存在共享硬链接，应视为只读历史归档。后续续训须加载父断点并写入新的运行目录；不要对旧best/last/epochN的模型或训练器文件进行原地写入，否则会同时改变其他同内容别名。当前运行中的快照和保存策略未改动。
+
 ## 视觉epoch4三组模块消融串行启动（2026-12-22，最新明确授权）
 
 - 用户明确要求“开始跑吧，一旦一个跑完就下个无缝连接”。授权顺序为去A桥、去B桥、去A/B桥三组，每组从相同视觉epoch4独立开始联合epoch1—10，共30个新增联合epoch；完整Full主线复用R020，不重训视觉预热或完整模型，不追加epoch11，不启动其余旧消融变体。
