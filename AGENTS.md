@@ -1,5 +1,15 @@
 # description21 项目长期约束
 
+## 三组消融epoch1—10已全部完成（2026-12-29实际核实）
+
+- 已重新读取真实queue.json、active_run/result及末轮日志，并对三个末阶段调用只读完整产物核验。队列completed、全部六个子阶段completed/exit0，每组联合epoch1—10齐全，SwanLab finished；全部逐轮权重、268图/6700Tag预测、SGIN冻结和禁用桥审计通过。最终组于2026-12-26 08:56:25北京时间结束。没有自动追加epoch11或其他训练。
+- 去A末运行`/app/trained_models/description21/visual4_ablation_no_A_f0_s42_resume_to_e10_20261223_022750_33d2ef`，checkpoint根`checkpoints/grounded_fold0_20261223_022809`，2026-12-24 03:31:08北京时间结束；总账R022，SwanLab `https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/7rjqtokq`。
+- 去B末运行`/app/trained_models/description21/visual4_ablation_no_B_f0_s42_resume_to_e10_20261224_061149_2cc61b`，checkpoint根`checkpoints/grounded_fold0_20261224_061209`，2026-12-25 06:16:42北京时间结束；总账R024，SwanLab `https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/tks2weey`。
+- 去A/B末运行`/app/trained_models/description21/visual4_ablation_no_AB_f0_s42_resume_to_e10_20261225_085706_8ba0d6`，checkpoint根`checkpoints/grounded_fold0_20261225_085727`；总账R026，SwanLab `https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/9m17zw0a`。末轮日志明确Done；active_run已completed、running=false，不再沿用12月22日启动时的epoch1进度。
+- 主选模仍严格最大化平均QWK＋总分SROCC，其他指标来自同一轮：Full epoch5为QWK0.802520686267/SROCC0.900841997391/联合1.703362683659/F1 0.788534157226；去A epoch1为0.800576565268/0.901168805658/1.701745370926/F1 0.745750581499；去B epoch5为0.801301333349/0.900670485419/1.701971818768/F1 0.773328434974；去A/B epoch1评分与去A完全相同、F1 0.736724008975。去A和去A/B评分十轮并列，按既定规则选最早轮；不是这些组的F1最佳轮。
+- 固定epoch10辅助F1：Full0.805622341409、去A0.775865479723、去B0.792192881745、去A/B0.746379809681。Full主选模联合指标领先三组，但增幅仅0.00139—0.00162；总分SROCC/RMSE不是每项最优，固定epoch10的联合评分及Macro AP也未优于所有消融。不能声称所有指标/轮次都最好、显著提升，或将F1当文本质量。
+- 固定总账现26条运行记录、114行含继承标记的epoch记录，errors为空；六个子运行不是六组独立消融。服务器三份比较CSV齐全。当地报告及四组40行指标导出在`output/experiments/visual4_ablation_20261229/ABLATION_RESULTS.md`、score_best_comparison.csv、fixed_epoch10_comparison.csv、all_epoch_metrics.csv。原始指标和权重未改动。
+
 ## 已完成权重存储清理（2026-12-22，用户明确授权）
 
 - 用户要求清理没用的权重。本次仅对已completed/exit0历史运行中SHA-256完全相同的独立副本进行原子硬链接去重；全部权重路径、best/last、逐轮归档、指标和不可变总账内容均保留，没有删除独有模型。当前整个消融运行及本批所有visual4_ablation目录不参与清理；原始专家、SketchSiam/Qwen预训练文件和数据集不在范围内。
