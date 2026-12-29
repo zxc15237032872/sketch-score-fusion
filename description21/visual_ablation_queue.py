@@ -65,7 +65,7 @@ def check_space():
     return free / 1024**3
 
 
-def validate_completed(run, target, variant=None):
+def validate_completed(run, target, variant=None, *, new_epoch_start=None):
     run = Path(run)
     result = read(run / 'result.json')
     if result.get('state') != 'completed' or result.get('exit_code') != 0:
@@ -106,7 +106,7 @@ def validate_completed(run, target, variant=None):
     freeze = read(cp / 'sgin_freeze_audit.json')
     if freeze['trainable_sgin_parameters'] or any(not r['unchanged'] for r in freeze['epochs']):
         raise RuntimeError('Frozen SGIN changed')
-    start = 1 if target == 1 else (2 if variant else 6)
+    start = new_epoch_start if new_epoch_start is not None else (1 if target == 1 else (2 if variant else 6))
     if [int(r['epoch']) for r in freeze['epochs']] != list(range(start, target + 1)):
         raise RuntimeError('Freeze audit epoch coverage mismatch')
     swanlab = read(cp / 'swanlab_status.json')

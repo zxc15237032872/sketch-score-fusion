@@ -21,6 +21,9 @@ def validate_joint_stage_request(args):
     expected = VISUAL_ABLATIONS.get(variant) if variant else (False, False)
     if expected is None or expected != (bool(args.disable_language_feedback), bool(args.disable_visual_bridge)):
         raise ValueError('Visual ablation name must exactly match the explicitly disabled A/B paths')
+    if getattr(args, 'visual_loss_ablation', None):
+        from visual_loss_ablation import validate_request
+        validate_request(args)
     if (not valid_target or args.eval_checkpoint or args.scoring_model != 'sgin'
             or not args.freeze_sgin or args.interaction_mode != 'qformer'
             or args.lambda_semantic_tag or args.attribute_gated_feedback or args.sgin_graph_only
@@ -122,6 +125,8 @@ def transfer_visual(model, path, tokenizer):
             visual_bridge_enabled=model.soft_prompt_adapter.enabled,
             disabled_modules='retained at construction for identical common initialization; not executed',
             disabled_B_tokens='zero placeholder tokens; sequence length unchanged')
+    if getattr(model, 'visual_loss_ablation', None):
+        model.visual_stage_transfer['visual_loss_ablation'] = model.visual_loss_ablation
     return model.visual_stage_transfer
 
 

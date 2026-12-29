@@ -28,7 +28,7 @@ CONFIG_KEYS = ('fold seed epochs sgin_init sgin_checkpoint ssl_backbone resume_c
                'disable_language_feedback disable_visual_bridge sgin_lr lr '
                'sgin_train_augmentation batch_size gradient_accumulation_steps '
                'scheduler_type warmup_ratio per_defect_csv all_csv img_dir '
-               'max_train_steps max_val_batches eval_checkpoint training_kind visual_warmup_checkpoint visual_ablation').split()
+               'max_train_steps max_val_batches eval_checkpoint training_kind visual_warmup_checkpoint visual_ablation visual_loss_ablation').split()
 
 
 def _read(path):
@@ -83,6 +83,9 @@ def _lock(path, blocking=True):
 
 
 def _method(config, name):
+    if config.get('visual_loss_ablation'):
+        label = {'no_text_ce': '去联合文本CE', 'no_tag_bce': '去联合Tag BCE'}[config['visual_loss_ablation']]
+        return '视觉epoch4损失消融：' + label + '（冻结SGIN）'
     if config.get('visual_ablation'):
         label = {'no_A': '去A桥', 'no_B': '去B桥', 'no_AB': '去A/B桥'}[config['visual_ablation']]
         return '视觉epoch4模块消融：' + label + '（冻结SGIN）'
