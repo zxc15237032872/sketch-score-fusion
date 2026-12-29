@@ -8,12 +8,14 @@
 | no_text_ce | 0 | 0.3 | 两桥开启 |
 | no_tag_bce | 1 | 0 | 两桥开启 |
 
-两组独立迁移与Full相同的视觉epoch4，联合阶段各训练1—10轮。视觉预热四轮不重训，SGIN始终全冻结，最终分数出自原评分头。保持002、Fold0/seed42、batch1×累积16、Tag微批4、学习率/衰减、增强/Dropout/BN及其他损失不变。每组先joint1，再完整恢复自己的模型、LoRA、Adam、constant67/warmup0、RNG和加载器运行joint2—10，不跨组继承联合状态。
+两组独立迁移与Full相同的视觉epoch4，联合阶段各训练1—5轮。视觉预热四轮不重训，SGIN始终全冻结，最终分数出自原评分头。保持002、Fold0/seed42、batch1×累积16、Tag微批4、学习率/衰减、增强/Dropout/BN及其他损失不变。每组先joint1，再完整恢复自己的模型、LoRA、Adam、constant67/warmup0、RNG和加载器运行joint2—5，不跨组继承联合状态。
 
 本次只移除联合阶段的指定损失：no_tag_bce仍继承有缺陷监督的视觉预热权重与全部59项Adam状态；不能称为从未使用Tag标签。保留分类头训练参数和优化器状态，零损失梯度下仍可能有历史Adam动量/权重衰减更新，不额外冻结分类头。no_text_ce仍执行相同Qwen前向、目标序列计算与答案前特征回放，保留评分到语言路径的梯度；不能称为没有语言模型或没有任何语言训练。原始CE/BCE照常记录，加权后的被移除项必须逐轮为零。
 
 不运行“去未交互评分锚定”对照：当前SGIN全冻结，该项对可训练参数本已无梯度。更换骨干、冻结策略或大幅改模块不是本批消融，不自动运行。
 
-入口`run_visual4_loss_ablation_queue.ipynb`，隔离快照`/workspace/experiment_versions/visual4_loss_ablation_v1_20261229/description21`，队列及三份比较CSV在`/app/trained_models/description21/ablation_suites/visual4_losses_to10_20261229/`。必须以真实Notebook、active_run及日志确认启动。正式单元同步输出，SwanLab在线；首组正常结束并通过完整产物、冻结、损失贡献与桥执行审计后再开启下一组。失败/中断、其他训练插入、资源不足均停止，不自动重跑。
+入口`run_visual4_loss_ablation_queue.ipynb`，隔离快照`/workspace/experiment_versions/visual4_loss_ablation_5epochs_v1_20261229/description21`，队列及三份比较CSV在`/app/trained_models/description21/ablation_suites/visual4_losses_to5_20261229/`。必须以真实Notebook、active_run及日志确认启动。正式单元同步输出，SwanLab在线；首组正常结束并通过完整产物、冻结、损失贡献与桥执行审计后再开启下一组。失败/中断、其他训练插入、资源不足均停止，不自动重跑。
 
-每轮保存268图/6700Tag完整验证、预测及完整模型/LoRA/训练器，正常结束追加不可变总账。主选模仍为1—10轮中平均QWK＋总分SROCC最大，并列取较早轮；其余指标来自同一断点。另列固定epoch10和全逐轮记录，缺陷F1不作为描述质量指标。Full保持epoch5主结果；对照实测更好或更差均如实记录。
+每轮保存268图/6700Tag完整验证、预测及完整模型/LoRA/训练器，正常结束追加不可变总账。主选模仍为1—5轮中平均QWK＋总分SROCC最大，并列取较早轮；其余指标来自同一断点。另列固定epoch5和全逐轮记录，缺陷F1不作为描述质量指标。Full保持epoch5主结果；对照实测更好或更差均如实记录。
+
+用户最新要求两组各5轮，覆盖此前10轮方案；不追加epoch6。新比较表将Full与已有三组桥消融也限制到联合1—5轮选模和固定epoch5，原1—10历史及论文主结果不改写。

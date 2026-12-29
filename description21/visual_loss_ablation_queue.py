@@ -6,7 +6,7 @@ from pathlib import Path
 import shutil
 
 from ablation_experiments import ensure_idle
-from checkpoint_selection import SELECTION_RULE
+from checkpoint_selection import SELECTION_RULE, best_epoch
 from experiment_runner import _write, active_run, build_command, run_foreground, start_training
 from followup_epoch2_queue import verify_online_login
 from visual_warmup_queue import check_version
@@ -15,7 +15,8 @@ import visual_ablation_queue as bridges
 
 ROOT = bridges.ROOT
 PARENT = bridges.PARENT
-DIRECTORY = ROOT / 'ablation_suites/visual4_losses_to10_20261229'
+MAX_EPOCHS = 5
+DIRECTORY = ROOT / 'ablation_suites/visual4_losses_to5_20261229'
 BRIDGE_SUITE = bridges.DIRECTORY
 BASE_SOURCE = Path('/workspace/experiment_versions/visual4_ablation_v1_20261222/description21')
 BASE_COMMIT = 'bd78469ba33ab87c9081d152b6f4c228645bc0e0'
@@ -28,7 +29,7 @@ def options(variant, parent=None):
     for key in ('output-dir', 'swanlab-name', 'resume-checkpoint'):
         values.pop(key, None)
     text, tag = VARIANTS[variant]
-    values.update({'epochs': 1 if parent is None else 10, 'archive-each-epoch': True,
+    values.update({'epochs': 1 if parent is None else MAX_EPOCHS, 'archive-each-epoch': True,
                    'visual-loss-ablation': variant, 'lambda-text': text, 'lambda-tag': tag,
                    'disable-language-feedback': False, 'disable-visual-bridge': False})
     if parent is not None:
@@ -38,8 +39,8 @@ def options(variant, parent=None):
 
 def check_space():
     free = shutil.disk_usage(ROOT).free / 2**30
-    if free < 45:
-        raise RuntimeError('Need 45 GiB for two ten-epoch archives; no old weights deleted')
+    if free < 25:
+        raise RuntimeError('Need 25 GiB for two five-epoch archives; no old weights deleted')
     return free
 
 
@@ -75,9 +76,11 @@ def plan(source):
         raise RuntimeError('Full reference best must remain joint epoch5')
     return {'source_commit': version['commit'], 'variants': list(VARIANTS), 'expected_latest': expected,
             'reference': reference, 'parent_visual_checkpoint': str(PARENT), 'free_gib': check_space(),
-            'selection_rule': SELECTION_RULE, 'joint_epochs_per_variant': 10, 'execution_mode': 'notebook',
+            'selection_rule': SELECTION_RULE, 'joint_epochs_per_variant': MAX_EPOCHS, 'execution_mode': 'notebook',
+            'bridge_references': [{'name': x['name'], **x['validation']} for x in previous['experiments']],
+            'comparison_window': 'joint epochs1-5 for all arms; original ten-epoch histories untouched',
             'scope': 'remove one joint-stage loss only; visual4 supervision/Adam states retained',
-            'schedule': 'joint1 then own full-state joint2-10, constant67/warmup0'}
+            'schedule': 'joint1 then own full-state joint2-5, constant67/warmup0'}
 
 
 def validate_completed(run, target, variant):
@@ -105,12 +108,33 @@ def validate_completed(run, target, variant):
         for filename in bridges.FILES:
             if not (cp / f'epoch{epoch}' / filename).is_file():
                 raise RuntimeError('Missing complete per-epoch checkpoint')
-    if target == 10:
+    if target == MAX_EPOCHS:
         resume = bridges.read(cp / 'resume_manifest.json')
-        if (tuple(resume[k] for k in ('completed_epoch','next_epoch','target_epoch','global_step')) != (1,2,10,67)
+        if (tuple(resume[k] for k in ('completed_epoch','next_epoch','target_epoch','global_step')) != (1,2,MAX_EPOCHS,67)
                 or resume['option_changes'] or not resume.get('rng_restored')):
             raise RuntimeError('Within-arm full-state continuation was reset or changed')
     return info
+
+
+def export_results(directory, record):
+    completed = [('Full', record['reference'])]
+    completed += [(x['name'], x) for x in record.get('bridge_references', [])]
+    completed += [(x['name'], x['validation']) for x in record['experiments'] if x['state']=='completed']
+    selected, fixed, all_rows = [], [], []
+    for name, info in completed:
+        cp = Path(info['checkpoint_root'])
+        history = [r for r in bridges.read(cp/'epoch_metrics.json') if int(r['epoch'])<=MAX_EPOCHS]
+        if [int(r['epoch']) for r in history] != list(range(1,MAX_EPOCHS+1)):
+            raise RuntimeError('Incomplete common five-epoch comparison window')
+        common = {'experiment': name, 'checkpoint_root': str(cp), 'swanlab_url': info['swanlab_url'],
+                  'comparison_window': 'joint1-5'}
+        winner = best_epoch(history)
+        selected.append({**common, **winner, 'checkpoint': str(cp/f"epoch{int(winner['epoch'])}")})
+        fixed.append({**common, **history[-1], 'checkpoint': str(cp/f'epoch{MAX_EPOCHS}')})
+        all_rows.extend({**common, **r} for r in history)
+    bridges.write_csv(directory/'score_best_comparison.csv',selected)
+    bridges.write_csv(directory/'fixed_epoch5_comparison.csv',fixed)
+    bridges.write_csv(directory/'all_epoch_metrics.csv',all_rows)
 
 
 def run(source, python):
@@ -129,10 +153,10 @@ def run(source, python):
                         '--checkpoint', str(PARENT), '--output', str(DIRECTORY / 'visual_parent_replay.json')], source)
         expected = specification['expected_latest']
         record['state'] = 'running'; _write(manifest, record)
-        bridges.export_results(DIRECTORY, record)
+        export_results(DIRECTORY, record)
         for experiment in record['experiments']:
             variant = experiment['name']; experiment['state'] = 'running'; parent = None
-            for target in (1, 10):
+            for target in (1, MAX_EPOCHS):
                 assert_latest(expected); check_version(source); check_version(BASE_SOURCE); check_space()
                 if parent:
                     # Same common optimizer/RNG checks, using this arm's own options.
@@ -145,7 +169,7 @@ def run(source, python):
                     if result.returncode or len(reports) != 1:
                         raise RuntimeError('Within-arm resume preflight failed')
                     proof = reports[0]
-                    if (tuple(proof[k] for k in ('completed_epoch','next_epoch','target_epoch','global_step')) != (1,2,10,67)
+                    if (tuple(proof[k] for k in ('completed_epoch','next_epoch','target_epoch','global_step')) != (1,2,MAX_EPOCHS,67)
                             or proof['option_changes'] or proof['legacy_rng_missing']
                             or not proof['data_loader_state_saved'] or proof['optimizer_states'] < 59
                             or proof['scheduler_total_steps'] != 67 or proof['scheduler_warmup_steps']):
@@ -157,7 +181,7 @@ def run(source, python):
                                    'check-training-protocol-only': True}), source)
                 stage = {'target_epoch': target, 'state': 'running'}
                 experiment['stages'].append(stage); record['current_experiment'] = variant; _write(manifest, record)
-                label = f'visual4_loss_{variant}_f0_s42_' + ('joint1' if target == 1 else 'resume_to_e10')
+                label = f'visual4_loss_{variant}_f0_s42_' + ('joint1' if target == 1 else f'resume_to_e{MAX_EPOCHS}')
                 status = start_training(source, str(python), options(variant, parent), ROOT, label,
                                         env=os.environ.copy(), require_swanlab=True, in_notebook=True)
                 stage.update(state=status['state'], run_dir=status['run_dir'], manifest=status['manifest'])
@@ -166,7 +190,7 @@ def run(source, python):
                 _write(DIRECTORY / f'{variant}_epoch{target}_completion.json', info)
                 expected = status['run_dir']; parent = Path(info['last'])
             experiment.update(state='completed', validation=info)
-            bridges.export_results(DIRECTORY, record); _write(manifest, record)
+            export_results(DIRECTORY, record); _write(manifest, record)
         record['state'] = 'completed'
         return record
     except BaseException as error:

@@ -6,6 +6,8 @@ VARIANTS = {'no_text_ce': (0., .3), 'no_tag_bce': (1., 0.)}
 
 def validate_request(args):
     name = args.visual_loss_ablation
+    if not 1 <= int(getattr(args, 'epochs', 1)) <= 5:
+        raise ValueError('The authorized loss-ablation budget is joint epochs1-5 only')
     if name not in VARIANTS or (args.lambda_text, args.lambda_tag) != VARIANTS[name]:
         raise ValueError('Loss ablation must remove exactly its named joint-stage loss')
     if (getattr(args, 'visual_ablation', None) or args.disable_language_feedback
