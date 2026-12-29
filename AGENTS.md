@@ -1,5 +1,12 @@
 # description21 项目长期约束
 
+## 固定第二研究点模型，转入论文整理（2026-12-29，用户最新决定）
+
+- 用户明确表示“不打算调模型了”。固定当前SGIN–Qwen框架及已完成实验，后续不主动修改架构、损失、冻结策略或追加调参/训练；旧串行训练授权已经执行完毕，不能据此继续新增实验。用户后续另有明确要求时再开展对应工作。
+- 第二研究点按“素描多属性评分、缺陷识别与辅助文字反馈的大小模型协同方法”组织；SGIN仍负责最终评分，Qwen负责辅助描述，通过A/B桥交互。评分综合表现与第一点接近，当前完整模型在已完成四组消融的预设联合指标上最优，但增益较小，不包装成显著超越第一点或每项指标均最好。
+- 主结果固定Full联合epoch5，评分与Tag指标全部使用同一断点；epoch10及各组F1峰值仅作为明确标注的辅助分析，不能跨轮拼接成同一个最终模型结果。
+- 接下来优先整理数据集扩展、模型方法、实验设置、完整结果/消融、已有标签可核验的预测案例及论文写作。需要案例时可进行独立推理和只读分析，不改变固定模型。辅助描述的模板监督来源及缺少细节真值的限制如实说明，分类F1不作为文本质量指标；最终论文要求由导师把关，不作毕业保证。
+
 ## 三组消融epoch1—10已全部完成（2026-12-29实际核实）
 
 - 已重新读取真实queue.json、active_run/result及末轮日志，并对三个末阶段调用只读完整产物核验。队列completed、全部六个子阶段completed/exit0，每组联合epoch1—10齐全，SwanLab finished；全部逐轮权重、268图/6700Tag预测、SGIN冻结和禁用桥审计通过。最终组于2026-12-26 08:56:25北京时间结束。没有自动追加epoch11或其他训练。
@@ -8,7 +15,7 @@
 - 去A/B末运行`/app/trained_models/description21/visual4_ablation_no_AB_f0_s42_resume_to_e10_20261225_085706_8ba0d6`，checkpoint根`checkpoints/grounded_fold0_20261225_085727`；总账R026，SwanLab `https://swanlab.cn/@Wood_in_the_forest/two_pass_collaborative/runs/9m17zw0a`。末轮日志明确Done；active_run已completed、running=false，不再沿用12月22日启动时的epoch1进度。
 - 主选模仍严格最大化平均QWK＋总分SROCC，其他指标来自同一轮：Full epoch5为QWK0.802520686267/SROCC0.900841997391/联合1.703362683659/F1 0.788534157226；去A epoch1为0.800576565268/0.901168805658/1.701745370926/F1 0.745750581499；去B epoch5为0.801301333349/0.900670485419/1.701971818768/F1 0.773328434974；去A/B epoch1评分与去A完全相同、F1 0.736724008975。去A和去A/B评分十轮并列，按既定规则选最早轮；不是这些组的F1最佳轮。
 - 固定epoch10辅助F1：Full0.805622341409、去A0.775865479723、去B0.792192881745、去A/B0.746379809681。Full主选模联合指标领先三组，但增幅仅0.00139—0.00162；总分SROCC/RMSE不是每项最优，固定epoch10的联合评分及Macro AP也未优于所有消融。不能声称所有指标/轮次都最好、显著提升，或将F1当文本质量。
-- 固定总账现26条运行记录、114行含继承标记的epoch记录，errors为空；六个子运行不是六组独立消融。服务器三份比较CSV齐全。当地报告及四组40行指标导出在`output/experiments/visual4_ablation_20261229/ABLATION_RESULTS.md`、score_best_comparison.csv、fixed_epoch10_comparison.csv、all_epoch_metrics.csv。原始指标和权重未改动。
+- 固定总账现26条运行记录、114行含继承标记的epoch记录，errors为空；六个子运行不是六组独立消融。服务器三份比较CSV齐全。本地报告及四组40行指标导出在`output/experiments/visual4_ablation_20261229/ABLATION_RESULTS.md`、score_best_comparison.csv、fixed_epoch10_comparison.csv、all_epoch_metrics.csv。原始指标和权重未改动。
 
 ## 已完成权重存储清理（2026-12-22，用户明确授权）
 
