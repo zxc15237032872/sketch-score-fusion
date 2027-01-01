@@ -31,6 +31,18 @@ def select_keys(validation, training, count, seed):
     return random.Random(seed).sample(sorted(validation), count)
 
 
+def restore_case_args(saved_args):
+    """Supply only the historical default for the later ablation declaration.
+
+    Full checkpoints predate this declaration. None means no declaration; the
+    saved bridge switches and all architecture values remain unchanged, and the
+    strict checkpoint loader still checks their equality.
+    """
+    values = dict(saved_args)
+    values.setdefault('visual_ablation', None)
+    return argparse.Namespace(**values)
+
+
 def main(default_epoch=10):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkpoint', required=True)
@@ -66,7 +78,7 @@ def main(default_epoch=10):
 
         saved = torch.load(checkpoint / 'grounded_two_pass_heads.pt', map_location='cpu',
                            weights_only=False, mmap=True)
-        args = argparse.Namespace(**saved['args'])
+        args = restore_case_args(saved['args'])
         epoch = saved.get('epoch')
         if epoch != cli.expected_epoch or args.fold != 0 or args.seed != 42 or args.scoring_model != 'sgin':
             raise ValueError(f'Expected Fold0/seed42 SGIN epoch{cli.expected_epoch}; got epoch={epoch}')
@@ -192,6 +204,9 @@ def main(default_epoch=10):
     except BaseException as error:
         status.update(state='failed', error=str(error), traceback=traceback.format_exc())
         dump(status_path, status)
+        if tracker is not None:
+            tracker.state.update(state='failed')
+            tracker._save_status()
         raise
 
 

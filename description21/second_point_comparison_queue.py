@@ -51,7 +51,37 @@ def resources():
     return free
 
 
-def plan(source):
+def case_setup_repair_plan(failed_run):
+    """Explicitly reviewed repair of the known pre-inference compatibility error.
+
+    Preserve the stopped queue; never infer a retry from an arbitrary failure.
+    This creates a separate one-shot queue, and does not resume or repeat a
+    trained epoch. The caller must explicitly pass the failed run directory.
+    """
+    import hashlib
+    failed_run=Path(failed_run).resolve()
+    if failed_run.parent!=ROOT.resolve():raise RuntimeError('Repair run must belong to this project')
+    original=DIRECTORY/'queue.json';queue=read(original)
+    if (queue.get('state')!='failed' or queue.get('source_commit')!='f7e678752609e5a5c15d5dfb83af2cf0dfe607fa'
+            or [(r['name'],r['state']) for r in queue['experiments']]!=[
+                ('full_epoch5_cases','failed'),('qwen_native_baseline','pending')]):
+        raise RuntimeError('Only the stopped original case-setup attempt can be repaired here')
+    final=read(failed_run/'result.json');status=read(failed_run/'checkpoints/status.json')
+    manifest=read(failed_run/'run.json')
+    if (final.get('state')!='failed' or final.get('exit_code')!=1 or status.get('state')!='failed'
+            or status.get('completed_images')!=0 or status.get('completed_tags')!=0
+            or status.get('error')!="'Namespace' object has no attribute 'visual_ablation'"
+            or Path(status['checkpoint']).resolve()!=(REFERENCE/'epoch5').resolve()
+            or Path(manifest['command'][2]).name!='infer_selected_checkpoint_cases.py'
+            or (failed_run/'checkpoints/cases.json').exists()):
+        raise RuntimeError('Repair is limited to the exact missing-argument error before any cases or training')
+    return {'failed_run':str(failed_run),'stopped_queue':str(original),
+            'stopped_queue_sha256':hashlib.sha256(original.read_bytes()).hexdigest(),
+            'case_setup_failure':status['error'],'images_previously_inferred':0,'training_epochs_repeated':0,
+            'queue_directory':str(DIRECTORY.with_name('qwen_native_and_full5_case_compat_v2_20270101'))}
+
+
+def plan(source,*,case_setup_repair=None):
     version=check_version(source);old=check_version(BASE_SOURCE)
     if old['commit']!=BASE_COMMIT:raise RuntimeError('Historical Full source changed')
     allowed={'experiment_runner.py','experiment_results.py','infer_epoch10_cases.py'}
@@ -62,12 +92,16 @@ def plan(source):
     if completed['state']!='completed':raise RuntimeError('Previous loss ablations are not complete')
     result=read(PREVIOUS/'result.json')
     if result['state']!='completed' or result['exit_code']!=0:raise RuntimeError('Previous last run failed')
-    assert_idle(PREVIOUS)
+    repair=case_setup_repair_plan(case_setup_repair) if case_setup_repair is not None else None
+    expected=Path(repair['failed_run']) if repair else PREVIOUS
+    assert_idle(expected)
     selected=read(REFERENCE/'best_selection.json')
     if selected['epoch']!=5:raise RuntimeError('Fixed Full reference must remain epoch5')
     for filename in ('grounded_two_pass_heads.pt','trainer_state.pt','adapter_model.safetensors','adapter_config.json'):
         if not (REFERENCE/'epoch5'/filename).is_file():raise RuntimeError('Complete Full epoch5 missing')
-    return {'source_commit':version['commit'],'stages':list(STAGES),'expected_latest':str(PREVIOUS),
+    return {'source_commit':version['commit'],'stages':list(STAGES),'expected_latest':str(expected),
+            'queue_directory':repair['queue_directory'] if repair else str(DIRECTORY),
+            'case_setup_repair':repair,
             'full_checkpoint':str(REFERENCE/'epoch5'),'classification_training_epochs':5,
             'initial_evaluation_epoch':0,'classification_selection':'fixed_epoch5',
             'main_scoring_selection':'unchanged: average attribute QWK + total SROCC',
@@ -139,9 +173,11 @@ def export(directory,record):
     write_csv(directory/'defect_baseline_comparison.csv',rows)
 
 
-def run(source,python):
-    source=Path(source);specification=plan(source)
-    DIRECTORY.mkdir(parents=True,exist_ok=True);manifest=DIRECTORY/'queue.json'
+def run(source,python,*,case_setup_repair=None):
+    source=Path(source)
+    specification=plan(source,case_setup_repair=case_setup_repair) if case_setup_repair is not None else plan(source)
+    directory=Path(specification.get('queue_directory',DIRECTORY))
+    directory.mkdir(parents=True,exist_ok=True);manifest=directory/'queue.json'
     record={**specification,'state':'preflight','created_at':dt.datetime.now(dt.timezone.utc).isoformat(),
             'experiments':[{'name':name,'state':'pending'} for name in STAGES]}
     with manifest.open('x',encoding='utf-8') as stream:json.dump(record,stream,indent=2)
@@ -149,9 +185,9 @@ def run(source,python):
     try:
         verify_online_login(python)
         run_foreground(build_command(source,str(python),{**options('qwen_native_baseline'),
-            'check-data-only':True,'output-dir':str(DIRECTORY/'data_check')},entrypoint=entrypoint('qwen_native_baseline')),source)
+            'check-data-only':True,'output-dir':str(directory/'data_check')},entrypoint=entrypoint('qwen_native_baseline')),source)
         expected=Path(specification['expected_latest']);record['state']='running';_write(manifest,record)
-        export(DIRECTORY,record)
+        export(directory,record)
         for current in record['experiments']:
             assert_idle(expected);check_version(source);check_version(BASE_SOURCE);resources()
             name=current['name'];current['state']='running';record['current_experiment']=name;_write(manifest,record)
@@ -161,7 +197,7 @@ def run(source,python):
             current.update(state=status['state'],run_dir=status['run_dir'],manifest=status['manifest']);_write(manifest,record)
             proof=validate_cases(status['run_dir']) if name=='full_epoch5_cases' else validate_native(status['run_dir'])
             current.update(state='completed',validation=proof);expected=Path(status['run_dir'])
-            export(DIRECTORY,record);_write(manifest,record)
+            export(directory,record);_write(manifest,record)
         record['state']='completed';return record
     except BaseException as error:
         state='stopped' if isinstance(error,KeyboardInterrupt) else 'failed'

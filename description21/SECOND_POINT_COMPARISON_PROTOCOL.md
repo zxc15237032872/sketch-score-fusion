@@ -21,3 +21,5 @@ LoRA r64/alpha128/dropout0.05，只含语言q/k/v/o；冻结视觉编码器及�
 这是新增缺陷单任务外部基线，不输出总分或五属性分。评分指标留空，不伪造SGIN分数。主对比预先固定Qwen第5轮，另列epoch0零样本和全部1—5轮；不按验证F1挑轮。Full仍按平均QWK＋总分SROCC选择epoch5，不改任何既有选模。F1/AP评价二值缺陷，不是描述质量。
 
 入口`run_second_point_comparisons.ipynb`。推送GitHub、服务器pull后建立独立快照，通过Notebook正式单元同步执行，SwanLab在线。所有产物在/app/trained_models/description21；完整实验结束后自动追加不可变总账，分类单任务在汇总中单列。历史总账不得改写。任何阶段失败/中断、资源不足或插入其他训练均停止后续，不自动重跑。
+
+2027-01-01案例初始化兼容修复：首次队列在加载旧Full断点时因缺少后来新增的`visual_ablation`字段停止，尚未推理任何图像或执行训练。修复仅补齐缺失声明的历史默认值None，保存的桥开关、结构和权重不变；严格加载检查保留。原失败队列及日志不改写。专用修复入口`run_second_point_comparisons_case_compat_v2.ipynb`显式传入该失败运行，核对确切错误、0图/0Tag且Qwen未启动后，在独立`qwen_native_and_full5_case_compat_v2_20270101`目录执行一次；其他错误或已完成部分案例不允许套用此修复。重新执行前须通过真实Full epoch5加载及评分重放检查，不把检查当作完成案例或训练。该队列仍不具备自动重试或忽略失败推进下一组的机制。

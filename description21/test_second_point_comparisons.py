@@ -7,11 +7,23 @@ import unittest
 from unittest.mock import patch
 
 from qwen_defect_baseline import prompt,token_ids,validate_budget,KIND
+from infer_epoch10_cases import restore_case_args
 import second_point_comparison_queue as Q
 import experiment_results as results
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_old_full_case_args_get_only_the_missing_ablation_declaration(self):
+        saved={'fold':0,'seed':42,'disable_language_feedback':False,'disable_visual_bridge':False,
+               'qformer_layers':12,'sgin_feedback_strength':.1}
+        before=copy.deepcopy(saved)
+        restored=restore_case_args(saved)
+        self.assertEqual(vars(restored),saved|{'visual_ablation':None})
+        self.assertEqual(saved,before)
+        declared=restore_case_args(saved|{'visual_ablation':'no_A','disable_language_feedback':True})
+        self.assertEqual(declared.visual_ablation,'no_A')
+        self.assertTrue(declared.disable_language_feedback)
+
     def test_prompt_cannot_read_labels_scores_or_template_targets(self):
         question={'dimension':'构图','tag':'动态僵硬','prompt':'是否存在动态僵硬？'}
         a=prompt('一幅人物素描。',question|{'has_defect':0,'target_text':'NEGATIVE_SECRET','gt_total':10})
@@ -131,6 +143,25 @@ class QueueTests(unittest.TestCase):
     def test_one_shot_activation_cannot_run_twice(self):
         self.exercise()
         with patch.object(Q,'plan',return_value={}),self.assertRaises(FileExistsError):Q.run(self.root,'python')
+
+    def test_case_setup_repair_is_explicit_and_rejects_partial_inference_or_other_failures(self):
+        old=self.root/'queue/queue.json';old.parent.mkdir()
+        old.write_text(json.dumps({'state':'failed','source_commit':'f7e678752609e5a5c15d5dfb83af2cf0dfe607fa',
+            'experiments':[{'name':'full_epoch5_cases','state':'failed'},{'name':'qwen_native_baseline','state':'pending'}]}))
+        failed=self.root/'failed';(failed/'checkpoints').mkdir(parents=True)
+        (failed/'result.json').write_text(json.dumps({'state':'failed','exit_code':1}))
+        (failed/'run.json').write_text(json.dumps({'command':['python','-u','infer_selected_checkpoint_cases.py']}))
+        status={'state':'failed','completed_images':0,'completed_tags':0,
+                'error':"'Namespace' object has no attribute 'visual_ablation'",'checkpoint':str(self.root/'reference/epoch5')}
+        target=failed/'checkpoints/status.json';target.write_text(json.dumps(status));before=old.read_bytes()
+        with patch.object(Q,'ROOT',self.root),patch.object(Q,'REFERENCE',self.root/'reference'):
+            proof=Q.case_setup_repair_plan(failed)
+            self.assertEqual(proof['training_epochs_repeated'],0)
+            self.assertNotEqual(Path(proof['queue_directory']),old.parent)
+            self.assertEqual(old.read_bytes(),before)
+            for change in ({'completed_images':1},{'completed_tags':4},{'error':'CUDA out of memory'}):
+                target.write_text(json.dumps(status|change))
+                with self.assertRaises(RuntimeError):Q.case_setup_repair_plan(failed)
 
 
 if __name__=='__main__':unittest.main()
