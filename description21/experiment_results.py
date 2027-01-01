@@ -28,7 +28,8 @@ CONFIG_KEYS = ('fold seed epochs sgin_init sgin_checkpoint ssl_backbone resume_c
                'disable_language_feedback disable_visual_bridge sgin_lr lr '
                'sgin_train_augmentation batch_size gradient_accumulation_steps '
                'scheduler_type warmup_ratio per_defect_csv all_csv img_dir '
-               'max_train_steps max_val_batches eval_checkpoint training_kind visual_warmup_checkpoint visual_ablation visual_loss_ablation').split()
+               'max_train_steps max_val_batches eval_checkpoint training_kind visual_warmup_checkpoint visual_ablation visual_loss_ablation '
+               'selection_policy classification_initial_epoch').split()
 
 
 def _read(path):
@@ -83,6 +84,8 @@ def _lock(path, blocking=True):
 
 
 def _method(config, name):
+    if config.get('training_kind') == 'qwen_native_defect_baseline_v1':
+        return '原生Qwen缺陷单任务对照（零样本＋LoRA固定第5轮）'
     if config.get('visual_loss_ablation'):
         label = {'no_text_ce': '去联合文本CE', 'no_tag_bce': '去联合Tag BCE'}[config['visual_loss_ablation']]
         return '视觉epoch4损失消融：' + label + '（冻结SGIN）'
@@ -157,12 +160,21 @@ def collect_run(manifest):
     best = best_epoch(history)
     selection = _read(cp / 'best_selection.json') if (cp / 'best_selection.json').is_file() else {}
     saved = {}
-    weight_name = ('sgin_tag_warmup.pt' if config.get('training_kind') == 'sgin_tag_visual_warmup_v1'
-                   else 'grounded_two_pass_heads.pt')
+    classification_only = config.get('training_kind') == 'qwen_native_defect_baseline_v1'
+    if classification_only:
+        if config.get('selection_policy') != 'fixed_epoch5' or config.get('classification_initial_epoch') != 0:
+            raise ValueError('Independent classification baseline must keep its declared fixed epoch5 protocol')
+        if epochs != [0,1,2,3,4,5] or best is not None:
+            raise ValueError('Expected zero-shot evaluation0 and five nonscoring training epochs')
+    weight_name = ('qwen_defect_state.pt' if classification_only else
+                   ('sgin_tag_warmup.pt' if config.get('training_kind') == 'sgin_tag_visual_warmup_v1'
+                    else 'grounded_two_pass_heads.pt'))
     # The saved best may be inherited; a metric row alone does not prove a weight exists.
     for label, epoch in [('last', int(new[-1]['epoch'])), ('best', selection.get('epoch'))]:
         path = cp / label
-        if epoch is not None and (path / weight_name).is_file():
+        extra_complete = (not classification_only or all((path / filename).is_file() for filename in
+                           ('adapter_config.json','adapter_model.safetensors','trainer_state.pt')))
+        if epoch is not None and (path / weight_name).is_file() and extra_complete:
             saved[label] = {'epoch': int(epoch), 'path': str(path)}
     evidence = {str(p): hashlib.sha256(p.read_bytes()).hexdigest()
                 for p in (manifest, root / 'result.json', metrics_path,
@@ -172,7 +184,8 @@ def collect_run(manifest):
     return _clean({'run_id': str(root), 'label': record.get('label', root.name),
                    'method': _method(config, root.name), 'created_at': record.get('created_at'),
                    'finished_at': result.get('finished_at'), 'state': 'completed',
-                   'scope': 'full_fold0_seed42' if full else 'smoke_or_other_protocol',
+                   'scope': ('classification_only_fold0_seed42' if classification_only else
+                             ('full_fold0_seed42' if full else 'smoke_or_other_protocol')),
                    'config': config, 'parent_checkpoint': config.get('resume_checkpoint') or config.get('visual_warmup_checkpoint'),
                    'inherited_through_epoch': completed, 'history': history,
                    'last_new': new[-1], 'best_new': best_epoch(new), 'best_history': best,
@@ -223,7 +236,8 @@ def render_views(output, records, states, errors):
         for metrics in record['history']:
             epochs.append({'id': ident, 'run_dir': record['run_id'], 'method': record['method'],
                            'scope': record['scope'],
-                           'epoch_role': 'inherited' if int(metrics['epoch']) < first else 'new',
+                           'epoch_role': ('initial_evaluation' if record['scope']=='classification_only_fold0_seed42' and int(metrics['epoch'])==0
+                                          else ('inherited' if int(metrics['epoch']) < first else 'new')),
                            **metrics})
         if record['scope'] == 'full_fold0_seed42':
             vals = [ident, record['method'], row['new_epochs'], str(row['epoch'])]
@@ -233,6 +247,17 @@ def render_views(output, records, states, errors):
     lines += ['', '上表统一展示每次运行的最后一个新增 epoch；不是按 F1 挑选。',
               '各轮完整指标见 [epoch_metrics.csv](epoch_metrics.csv)；本次联合最佳指标和权重是否保留见下方对应记录。',
               '相同划分不代表只改变一个变量；初始化、冻结、损失及数据版本见配置和原始路径。', '', '## 运行状态', '']
+    classification_records=[r for r in records if r['scope']=='classification_only_fold0_seed42']
+    if classification_records:
+        lines[-2:] = ['', '## 独立缺陷识别对照（没有评分输出）', '',
+                      '固定第5轮，不按验证F1挑轮；零样本epoch0是初始评估，不是已训练轮次。评分指标留空。', '',
+                      '| 方案 | 零样本F1 | 第5轮F1 | 第5轮Macro F1 | 第5轮Macro AP |',
+                      '|---|---:|---:|---:|---:|']
+        for r in classification_records:
+            initial=next(x for x in r['history'] if int(x['epoch'])==0);last=r['last_new']
+            lines.append('| '+r['method']+' | '+' | '.join(_fmt(v) for v in
+                         [initial.get('Val_Tag_F1'),last.get('Val_Tag_F1'),last.get('Val_Tag_Macro_F1'),last.get('Val_Tag_Macro_AP')])+' |')
+        lines += ['', '## 运行状态', '']
     for state in states:
         lines.append(f"- `{state['run_id']}`：{state['state']}。")
     if not states:

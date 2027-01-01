@@ -75,7 +75,8 @@ def _identity(pid: int) -> str | None:
 def build_command(project_dir: Path, python: str, options: Mapping, *,
                   entrypoint: str = 'train_two_pass.py') -> list[str]:
     project_dir = Path(project_dir).resolve()
-    if entrypoint not in {'train_two_pass.py', 'train_sgin_tag_warmup.py', 'train_sgin_tag_resume.py'}:
+    if entrypoint not in {'train_two_pass.py', 'train_sgin_tag_warmup.py', 'train_sgin_tag_resume.py',
+                          'train_qwen_defect_baseline.py', 'infer_selected_checkpoint_cases.py'}:
         raise ValueError('Unknown experiment entrypoint')
     script = project_dir / entrypoint
     if not script.is_file():
@@ -183,6 +184,10 @@ def start_training(project_dir: Path, python: str, options: Mapping,
                   "log": str(run_dir / "train.log"), "python": str(python),
                   "options": {key: str(value) if isinstance(value, Path) else value
                               for key, value in effective.items()}, "command": command}
+        if entrypoint == 'train_qwen_defect_baseline.py':
+            record['selection_rule']='fixed epoch5; epoch0 is a zero-shot evaluation, no scoring outputs'
+        elif entrypoint == 'infer_selected_checkpoint_cases.py':
+            record['selection_rule']='frozen Full epoch5 qualitative inference; no checkpoint selection'
         _write(manifest, record)
         _write(runs_root / "active_run.json", {"manifest": str(manifest)})
         if in_notebook:

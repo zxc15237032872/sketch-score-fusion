@@ -31,10 +31,12 @@ def select_keys(validation, training, count, seed):
     return random.Random(seed).sample(sorted(validation), count)
 
 
-def main():
+def main(default_epoch=10):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkpoint', required=True)
-    parser.add_argument('--output', required=True)
+    parser.add_argument('--output', '--output-dir', dest='output', required=True)
+    parser.add_argument('--expected-epoch', type=int, choices=[5,10], default=default_epoch)
+    parser.add_argument('--swanlab-name', default=None)
     parser.add_argument('--count', type=int, default=10)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--max-new-tokens', type=int, default=128)
@@ -66,10 +68,10 @@ def main():
                            weights_only=False, mmap=True)
         args = argparse.Namespace(**saved['args'])
         epoch = saved.get('epoch')
-        if epoch != 10 or args.fold != 0 or args.seed != 42 or args.scoring_model != 'sgin':
-            raise ValueError(f'Expected Fold0/seed42 SGIN epoch10; got epoch={epoch}')
+        if epoch != cli.expected_epoch or args.fold != 0 or args.seed != 42 or args.scoring_model != 'sgin':
+            raise ValueError(f'Expected Fold0/seed42 SGIN epoch{cli.expected_epoch}; got epoch={epoch}')
         args.no_swanlab = False
-        args.swanlab_name = 'epoch10_validation_10_cases_seed42'
+        args.swanlab_name = cli.swanlab_name or f'epoch{epoch}_validation_{cli.count}_cases_seed42'
         args.case_inference = vars(cli)
         set_seed(cli.seed)
         _, targets = load_image_score_targets(args.all_csv)
@@ -91,7 +93,7 @@ def main():
             if len(tags) != 25 or len({row['tag'] for row in tags}) != 25:
                 raise ValueError(f'{key} does not have exactly 25 unique Tags')
         reference_scores = {r['image_key']: r for r in
-                            map(json.loads, (checkpoint.parent / 'val_scores_epoch10.jsonl').read_text().splitlines())}
+                            map(json.loads, (checkpoint.parent / f'val_scores_epoch{epoch}.jsonl').read_text().splitlines())}
         metadata = dict(checkpoint=str(checkpoint), epoch=epoch, fold=args.fold, seed=args.seed,
                         sampling='random.Random(42).sample(sorted(validation_keys), 10)',
                         selected_image_keys=selected, total_images=cli.count, tags_per_image=25,
@@ -151,7 +153,7 @@ def main():
                 recorded = reference_scores[key]
                 difference = abs(total - recorded['total_pred'])
                 if difference > 0.001 or ordinal != recorded['attributes_ordinal']:
-                    raise RuntimeError(f'Epoch10 saved validation replay differs for {key}: {difference}')
+                    raise RuntimeError(f'Epoch{epoch} saved validation replay differs for {key}: {difference}')
                 probs = torch.cat(logits).sigmoid().reshape(-1).cpu().tolist()
                 tag_records = [dict(dimension=row['dimension'], tag=row['tag'],
                                     reference_text=row['target_text'], generated_text=generated[i],
@@ -181,7 +183,7 @@ def main():
             raise RuntimeError('SGIN weights or buffers changed during inference')
         dump(root / 'provenance.json', metadata)
         tracker.finish()
-        with zipfile.ZipFile(root / 'epoch10_cases_data.zip', 'w', zipfile.ZIP_DEFLATED) as archive:
+        with zipfile.ZipFile(root / f'epoch{epoch}_cases_data.zip', 'w', zipfile.ZIP_DEFLATED) as archive:
             for path in [root/'cases.json', root/'provenance.json', *sorted((root/'images').glob('*.png'))]:
                 archive.write(path, path.relative_to(root))
         status.update(state='completed', finished_at=dt.datetime.now(dt.timezone.utc).isoformat())
